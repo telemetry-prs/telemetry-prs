@@ -1,5 +1,5 @@
 name: 'Telemetry PRs'
-description: 'Catch missing OpenTelemetry spans, metrics, logs, and high-cardinality labels in TS/Node PRs — static, in-CI.'
+description: 'Stop PRs from breaking alerts, leaking PII, or blowing up cardinality — static TS/Node check, 100% in CI.'
 author: 'Telemetry PRs'
 branding:
   icon: 'activity'

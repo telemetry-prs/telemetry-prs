@@ -80,6 +80,24 @@ export const DEFAULT_CONFIG: TelemetryConfig = {
     ],
   },
   rules: {
+    'broken-telemetry-refs': {
+      enabled: true,
+      impact: 'high',
+      require: [],
+      matchMode: 'any',
+      minLines: 1,
+      description:
+        'Removing or renaming a metric referenced by alerts, dashboards, or Terraform monitors breaks monitoring silently',
+    },
+    'pii-in-telemetry': {
+      enabled: true,
+      impact: 'high',
+      require: [],
+      matchMode: 'any',
+      minLines: 1,
+      description:
+        'PII, credentials, and auth headers must not be attached to spans, metrics, or structured logs',
+    },
     'metric-cardinality': {
       enabled: true,
       impact: 'high',
@@ -211,6 +229,14 @@ export function shouldBlockOnImpact(
 
 export function mergeConfig(partial: PartialConfig): TelemetryConfig {
   const rules: Record<RuleId, RuleConfig> = {
+    'broken-telemetry-refs': mergeRule(
+      DEFAULT_CONFIG.rules['broken-telemetry-refs'],
+      partial.rules?.['broken-telemetry-refs'],
+    ),
+    'pii-in-telemetry': mergeRule(
+      DEFAULT_CONFIG.rules['pii-in-telemetry'],
+      partial.rules?.['pii-in-telemetry'],
+    ),
     'metric-cardinality': mergeRule(
       DEFAULT_CONFIG.rules['metric-cardinality'],
       partial.rules?.['metric-cardinality'],

@@ -30,7 +30,7 @@ new Worker('emails', async (job) => {
 
   assert.equal(sarif.version, '2.1.0');
   assert.equal(sarif.runs.length, 1);
-  assert.equal(sarif.runs[0]?.tool.driver.rules.length, 5);
+  assert.equal(sarif.runs[0]?.tool.driver.rules.length, 7);
   assert.equal(sarif.runs[0]?.results.length, 1);
   assert.equal(sarif.runs[0]?.results[0]?.ruleId, 'queue-consumers');
   assert.equal(sarif.runs[0]?.results[0]?.level, 'error');
@@ -233,5 +233,68 @@ test('detectRepoTelemetry flags missing observability SDKs and detects package.j
     fs.rmSync(emptyRepo, { recursive: true, force: true });
     fs.rmSync(monorepo, { recursive: true, force: true });
     fs.rmSync(cfRepo, { recursive: true, force: true });
+  }
+});
+
+test('broken-telemetry-refs catches renamed or removed metrics used in Prometheus alerts, Grafana dashboards, and Terraform monitors via --staged', () => {
+  const dir = makeTempDir('telemetry-prs-refs-');
+  const cliPath = path.resolve(process.cwd(), 'src', 'cli.ts');
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'alerts'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'dashboards'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'infra'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(dir, 'src', 'metrics.ts'),
+      `export const paymentsCounter = meter.createCounter('checkout.payments');\nexport const unusedCounter = meter.createCounter('internal.debug');\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'alerts', 'checkout.yml'),
+      `groups:\n  - name: checkout\n    rules:\n      - alert: PaymentsDrop\n        expr: rate(checkout_payments_total[5m]) == 0\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'dashboards', 'payments.json'),
+      JSON.stringify({ panels: [{ targets: [{ expr: 'sum(checkout_payments_total)' }] }] }, null, 2),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'infra', 'monitors.tf'),
+      `resource "datadog_monitor" "payments" {\n  query = "sum(last_5m):sum:checkout.payments{*}.as_count() < 1"\n}\n`,
+      'utf8',
+    );
+
+    execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'initial'], { cwd: dir, stdio: 'ignore' });
+
+    fs.writeFileSync(
+      path.join(dir, 'src', 'metrics.ts'),
+      `export const paymentsCounter = meter.createCounter('checkout.orders_v2');\n`,
+      'utf8',
+    );
+    execFileSync('git', ['add', 'src/metrics.ts'], { cwd: dir, stdio: 'ignore' });
+
+    const stagedRun = spawnSync(
+      process.execPath,
+      [cliPath, 'check', '--staged', '--block-on', 'high', '--format', 'json'],
+      { cwd: dir, encoding: 'utf8' },
+    );
+
+    assert.equal(stagedRun.status, 1);
+    const report = JSON.parse(stagedRun.stdout);
+    assert.equal(report.highImpactCount, 1);
+    assert.equal(report.findings[0]?.ruleId, 'broken-telemetry-refs');
+    assert.equal(report.findings[0]?.symbolName, 'checkout.payments');
+    assert.ok(report.findings[0]?.message.includes('alerts/checkout.yml:5'));
+    assert.ok(report.findings[0]?.message.includes('dashboards/payments.json:'));
+    assert.ok(report.findings[0]?.message.includes('infra/monitors.tf:2'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

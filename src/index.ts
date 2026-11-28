@@ -9,7 +9,7 @@ import {
   resolveBlockOn,
   shouldBlockOnImpact,
 } from './config.ts';
-import { parsePatchAddedLines, parseUnifiedDiff } from './diff.ts';
+import { parsePatchLines, parseUnifiedDiff } from './diff.ts';
 import {
   formatPrComment,
   type FormatPrCommentOptions,
@@ -33,14 +33,17 @@ async function getPrDiffFiles(
 
   const diffFiles: DiffFile[] = [];
   for (const file of files) {
-    if (file.status === 'removed' || !file.patch) {
+    if (!file.patch) {
       continue;
     }
-    const addedLines = parsePatchAddedLines(file.patch);
-    if (addedLines.size > 0) {
+    const { addedLines, removedLines } = parsePatchLines(file.patch);
+    const deleted = file.status === 'removed';
+    if (addedLines.size > 0 || removedLines.length > 0) {
       diffFiles.push({
         filePath: file.filename.replace(/\\/g, '/'),
         addedLines,
+        removedLines,
+        deleted,
       });
     }
   }

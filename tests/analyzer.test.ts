@@ -1136,3 +1136,41 @@ export async function scrape(page: any) {
     ],
   );
 });
+
+test('pii-in-telemetry flags sensitive keys and auth headers in spans, logs, and metrics while ignoring non-telemetry code', () => {
+  const code = `
+function handleAuth(span: any, req: any, user: any) {
+  span.setAttribute('email', user.email);
+  span.setAttributes({ auth_token: req.headers.authorization, plan: 'pro' });
+  logger.info({ password: user.password, ssn: user.ssn }, 'user login');
+  loginCounter.add(1, { credit_card: user.card, region: 'eu' });
+
+  span.setAttribute('plan', 'pro');
+  logger.info({ userTier: 'enterprise', status: 200 }, 'ok');
+  const formPayload = { email: user.email, password: user.password };
+  emailQueue.add('welcome', formPayload);
+
+  // telemetry-prs-ignore: pii-in-telemetry
+  logger.debug({ email: user.email }, 'redacted downstream');
+}
+`;
+
+  const report = analyzeTargets(
+    [{ filePath: 'src/auth.ts', content: code }],
+    DEFAULT_CONFIG,
+  );
+
+  const piiFindings = report.findings.filter((f) => f.ruleId === 'pii-in-telemetry');
+  assert.equal(piiFindings.length, 4);
+  assert.ok(piiFindings.every((f) => f.impact === 'high'));
+  assert.deepEqual(
+    piiFindings.map((f) => f.symbolName),
+    ['span.setAttribute', 'span.setAttributes', 'logger.info', 'loginCounter.add'],
+  );
+  assert.ok(piiFindings[0]?.message.includes('`email`'));
+  assert.ok(piiFindings[1]?.message.includes('`auth_token`'));
+  assert.ok(piiFindings[1]?.message.includes('`req.headers.authorization`'));
+  assert.ok(piiFindings[2]?.message.includes('`password`'));
+  assert.ok(piiFindings[2]?.message.includes('`ssn`'));
+  assert.ok(piiFindings[3]?.message.includes('`credit_card`'));
+});

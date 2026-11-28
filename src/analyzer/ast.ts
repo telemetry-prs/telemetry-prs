@@ -125,6 +125,53 @@ const HIGH_CARDINALITY_LABEL_KEY_RE =
 const HIGH_CARDINALITY_VALUE_RE =
   /\b(?:req|request)\.(?:url|originalUrl|path)\b|\b(?:err|error)\.(?:message|stack)\b|\bDate\.now\s*\(|\bnew\s+Date\s*\(|\b(?:crypto\.)?randomUUID\s*\(|\buuid(?:v[147])?\s*\(|\bMath\.random\s*\(/;
 
+const PII_KEY_RE =
+  /^(?:password|passwd|pwd|secret|clientsecret|apikey|accesstoken|refreshtoken|authtoken|bearertoken|authorization|cookie|setcookie|ssn|socialsecurity|socialsecuritynumber|creditcard|cardnumber|cvv|cvc|pan|iban|email|useremail|customeremail|phone|phonenumber|mobilephone|dateofbirth|dob|privatekey|taxid)$/i;
+
+const PII_VALUE_RE =
+  /\b(?:req|request)\.headers(?:\[['"`](?:authorization|cookie|x-api-key)['"`]\]|\.(?:authorization|cookie)\b|\.get\s*\(\s*['"`](?:authorization|cookie|x-api-key)['"`]\s*\))/i;
+
+const LOGGER_RECEIVER_RE = /(?:^|\.)(?:logger|log)$/i;
+const LOGGER_METHODS = new Set(['trace', 'debug', 'info', 'warn', 'error', 'fatal']);
+
+function isPiiKey(raw: string): boolean {
+  return PII_KEY_RE.test(normalizeMetricLabelKey(raw));
+}
+
+function inspectPiiObject(
+  sourceFile: ts.SourceFile,
+  obj: ts.ObjectLiteralExpression,
+): { keys: string[]; values: string[] } {
+  const keys = new Set<string>();
+  const values = new Set<string>();
+
+  for (const prop of obj.properties) {
+    if (ts.isShorthandPropertyAssignment(prop)) {
+      const key = prop.name.text;
+      if (isPiiKey(key)) {
+        keys.add(key);
+      }
+      continue;
+    }
+    if (!ts.isPropertyAssignment(prop)) {
+      continue;
+    }
+    const key = prop.name.getText(sourceFile).replace(/^['"]|['"]$/g, '');
+    if (key && isPiiKey(key)) {
+      keys.add(key);
+    }
+    const valText = prop.initializer.getText(sourceFile);
+    if (PII_VALUE_RE.test(valText)) {
+      values.add(valText);
+    }
+  }
+
+  return {
+    keys: Array.from(keys),
+    values: Array.from(values),
+  };
+}
+
 function normalizeMetricLabelKey(raw: string): string {
   return raw.replace(/[._\-\s]/g, '').toLowerCase();
 }
@@ -1446,6 +1493,124 @@ export function extractCodeUnits(
                 cardinalityLabels: labels,
                 cardinalityValues: values,
               });
+            }
+
+            const pii = inspectPiiObject(sourceFile, attrObj);
+            if (pii.keys.length > 0 || pii.values.length > 0) {
+              const { startLine, endLine } = getLineRange(sourceFile, node);
+              const anchorNodes = [node, attrObj, findEnclosingStatement(node)];
+              const ignored = hasIgnoreDirective(
+                sourceFile,
+                anchorNodes,
+                'pii-in-telemetry',
+              );
+              units.push({
+                ruleId: 'pii-in-telemetry',
+                kind: 'pii-in-telemetry',
+                symbolName: `${receiverText}.${methodName}`,
+                framework,
+                startLine,
+                endLine,
+                lineCount: Math.max(1, endLine - startLine + 1),
+                ignored,
+                foundSignals: [],
+                piiKeys: pii.keys,
+                piiValues: pii.values,
+              });
+            }
+          }
+        }
+
+        if (methodName === 'setAttribute' && node.arguments.length >= 2) {
+          const attrKey = getStringLiteralText(node.arguments[0]);
+          const valText = node.arguments[1]!.getText(sourceFile);
+          const keys = attrKey && isPiiKey(attrKey) ? [attrKey] : [];
+          const values = PII_VALUE_RE.test(valText) ? [valText] : [];
+          if (keys.length > 0 || values.length > 0) {
+            const { startLine, endLine } = getLineRange(sourceFile, node);
+            const anchorNodes = [node, findEnclosingStatement(node)];
+            const ignored = hasIgnoreDirective(
+              sourceFile,
+              anchorNodes,
+              'pii-in-telemetry',
+            );
+            units.push({
+              ruleId: 'pii-in-telemetry',
+              kind: 'pii-in-telemetry',
+              symbolName: `${receiverText}.setAttribute`,
+              framework: 'opentelemetry',
+              startLine,
+              endLine,
+              lineCount: Math.max(1, endLine - startLine + 1),
+              ignored,
+              foundSignals: [],
+              piiKeys: keys,
+              piiValues: values,
+            });
+          }
+        } else if (
+          (methodName === 'setAttributes' && node.arguments.length >= 1) ||
+          (methodName === 'addEvent' && node.arguments.length >= 2)
+        ) {
+          const rawArg = methodName === 'setAttributes' ? node.arguments[0]! : node.arguments[1]!;
+          const objArg = unwrapExpression(rawArg);
+          if (ts.isObjectLiteralExpression(objArg)) {
+            const pii = inspectPiiObject(sourceFile, objArg);
+            if (pii.keys.length > 0 || pii.values.length > 0) {
+              const { startLine, endLine } = getLineRange(sourceFile, node);
+              const anchorNodes = [node, objArg, findEnclosingStatement(node)];
+              const ignored = hasIgnoreDirective(
+                sourceFile,
+                anchorNodes,
+                'pii-in-telemetry',
+              );
+              units.push({
+                ruleId: 'pii-in-telemetry',
+                kind: 'pii-in-telemetry',
+                symbolName: `${receiverText}.${methodName}`,
+                framework: 'opentelemetry',
+                startLine,
+                endLine,
+                lineCount: Math.max(1, endLine - startLine + 1),
+                ignored,
+                foundSignals: [],
+                piiKeys: pii.keys,
+                piiValues: pii.values,
+              });
+            }
+          }
+        } else if (
+          LOGGER_RECEIVER_RE.test(receiverText) &&
+          LOGGER_METHODS.has(methodName)
+        ) {
+          for (const rawArg of node.arguments) {
+            const objArg = unwrapExpression(rawArg);
+            if (!ts.isObjectLiteralExpression(objArg)) {
+              continue;
+            }
+            const pii = inspectPiiObject(sourceFile, objArg);
+            if (pii.keys.length > 0 || pii.values.length > 0) {
+              const { startLine, endLine } = getLineRange(sourceFile, node);
+              const anchorNodes = [node, objArg, findEnclosingStatement(node)];
+              const ignored = hasIgnoreDirective(
+                sourceFile,
+                anchorNodes,
+                'pii-in-telemetry',
+              );
+              units.push({
+                ruleId: 'pii-in-telemetry',
+                kind: 'pii-in-telemetry',
+                symbolName: `${receiverText}.${methodName}`,
+                framework: 'structured-log',
+                startLine,
+                endLine,
+                lineCount: Math.max(1, endLine - startLine + 1),
+                ignored,
+                foundSignals: [],
+                piiKeys: pii.keys,
+                piiValues: pii.values,
+              });
+              break;
             }
           }
         }

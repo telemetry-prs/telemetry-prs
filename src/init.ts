@@ -135,6 +135,14 @@ export function runInit(options: InitOptions): InitResult {
       logs: unique(logs),
     },
     rules: {
+      'broken-telemetry-refs': {
+        enabled: DEFAULT_CONFIG.rules['broken-telemetry-refs'].enabled,
+        impact: DEFAULT_CONFIG.rules['broken-telemetry-refs'].impact,
+      },
+      'pii-in-telemetry': {
+        enabled: DEFAULT_CONFIG.rules['pii-in-telemetry'].enabled,
+        impact: DEFAULT_CONFIG.rules['pii-in-telemetry'].impact,
+      },
       'metric-cardinality': {
         enabled: DEFAULT_CONFIG.rules['metric-cardinality'].enabled,
         impact: DEFAULT_CONFIG.rules['metric-cardinality'].impact,

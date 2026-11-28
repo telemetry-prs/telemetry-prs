@@ -38,6 +38,8 @@ export interface SarifLog {
 }
 
 const RULE_IDS: RuleId[] = [
+  'broken-telemetry-refs',
+  'pii-in-telemetry',
   'metric-cardinality',
   'queue-consumers',
   'error-swallowing',
@@ -88,7 +90,7 @@ export function buildSarifReport(report: AnalysisReport): SarifLog {
         tool: {
           driver: {
             name: 'Telemetry PRs',
-            version: '0.2.1',
+            version: '0.3.0',
             informationUri: 'https://github.com/telemetry-prs/telemetry-prs',
             rules,
           },

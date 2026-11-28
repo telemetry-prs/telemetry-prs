@@ -4,9 +4,9 @@
 
 # Telemetry PRs
 
-Catch missing OpenTelemetry spans, metrics, logs, and high-cardinality metric labels in TypeScript/Node.js pull requests — **fast, static, vendor-neutral, and 100% inside your CI**.
+Stop TypeScript/Node.js changes from **breaking alerts, leaking PII into traces/logs, blowing up metric cardinality, or shipping uninstrumented code** — **fast, static, vendor-neutral, and 100% inside your CI or pre-commit hook**.
 
-Auto-instrumentation covers HTTP and database calls, not the business logic, background jobs, queue consumers, silent catch blocks, and unbounded metric labels that cause blind outages and billing spikes. Telemetry PRs runs on every PR diff, reports touched-code telemetry coverage, and groups gaps by **impact tier** (`high`, `medium`, `low`) before they merge.
+Works for pull requests, trunk-based development (`--staged`), and AI coding-agent workflows. Telemetry PRs analyzes your diff, catches removed metrics still referenced by Prometheus alerts, Grafana dashboards, or Terraform monitors, flags PII and unbounded metric labels, reports touched-code telemetry coverage, and ranks every finding by **impact tier** (`high`, `medium`, `low`).
 
 Available on **[GitHub Marketplace](https://github.com/marketplace/actions/telemetry-prs)**.
 
@@ -70,12 +70,14 @@ Monitoring gaps are ranked by operational impact rather than compiler `warning`/
 
 | Impact | Meaning | Default Rules |
 | :--- | :--- | :--- |
-| 🔴 **`high`** | Direct blind-spot outage or TSDB/billing cardinality explosion | `metric-cardinality`, `queue-consumers`, high-cardinality `otel-naming` |
+| 🔴 **`high`** | Broken alerts/dashboards, PII/credential leaks, TSDB cardinality blowups, or blind-spot workers | `broken-telemetry-refs`, `pii-in-telemetry`, `metric-cardinality`, `queue-consumers`, high-cardinality `otel-naming` |
 | 🟠 **`medium`** | Silent failure or missing business-level context (auto-instrumentation may still exist) | `error-swallowing`, `http-handlers` |
 | 🔵 **`low`** | Trace readability and query hygiene | generic or empty `otel-naming` |
 
 | Rule | Default Impact | What it checks |
 | :--- | :--- | :--- |
+| `broken-telemetry-refs` | `high` | Removed or renamed metrics in a diff that are still referenced by Prometheus alert/recording rules (`*.yml`/`*.yaml`), Grafana dashboards (`*.json`), or Terraform monitors (`*.tf`) |
+| `pii-in-telemetry` | `high` | PII, credentials, or auth headers (`password`, `secret`, `apiKey`, `accessToken`, `authorization`, `cookie`, `ssn`, `creditCard`, `email`, `phone`, `req.headers.authorization`) attached to OpenTelemetry spans, metrics, or structured logs |
 | `metric-cardinality` | `high` | Unbounded attribute/label keys (`userId`, `requestId`, `email`, `ip`, `orderId`, `traceId`, `sessionId`, `uuid`, `token`, `url`, etc.) and dynamic value expressions (`req.url`, `req.originalUrl`, `err.message`, `Date.now()`, `randomUUID()`) passed to OpenTelemetry `.add()`/`.record()` or `prom-client` `labelNames`/`.inc()`/`.observe()`/`.set()`/`.labels()` |
 | `queue-consumers` | `high` | BullMQ `Worker`, Bull `queue.process`, Agenda `agenda.define`, KafkaJS `eachMessage`/`eachBatch`, RabbitMQ `channel.consume`, SQS consumers, cron jobs, Inngest, AWS Lambda queue/event handlers, Cloudflare Workers `queue`/`scheduled`, and `workers/` functions |
 | `error-swallowing` | `medium` | `catch` blocks that do not rethrow or forward errors (`next(e)`, `done(e)`, `emit('error', ...)`) and emit no `recordException`, structured error log, or error metric (benign parse/probe fallbacks like `JSON.parse` are skipped) |
@@ -110,16 +112,18 @@ exclude:
   - "**/client/**"
 ```
 
-## Local CLI
+## Local CLI, Trunk-Based Development & AI Agent Hooks
 
 ```bash
 node dist/cli.cjs init --workflow
 node dist/cli.cjs check --base origin/main
-node dist/cli.cjs check --base origin/main --block-on high
+node dist/cli.cjs check --staged --block-on high
 node dist/cli.cjs scan ./src
 node dist/cli.cjs scan ./examples --format markdown
 node dist/cli.cjs scan ./examples --format sarif
 ```
+
+For trunk-based workflows or AI coding agents (Claude Code, Cursor, Codex), wire `check --staged --block-on high` into `.git/hooks/pre-commit` so broken alerts, PII leaks, and cardinality risks get caught before a commit ever lands on `main`.
 
 ## Development
 

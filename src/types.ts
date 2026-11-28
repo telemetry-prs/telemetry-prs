@@ -5,11 +5,13 @@ export type Impact = 'high' | 'medium' | 'low';
 export type BlockOn = 'none' | Impact;
 
 export type RuleId =
-  | 'http-handlers'
+  | 'broken-telemetry-refs'
+  | 'pii-in-telemetry'
+  | 'metric-cardinality'
   | 'queue-consumers'
   | 'error-swallowing'
-  | 'otel-naming'
-  | 'metric-cardinality';
+  | 'http-handlers'
+  | 'otel-naming';
 
 export type SignalKind = 'span' | 'span-error' | 'metric' | 'log';
 
@@ -45,6 +47,8 @@ export interface TelemetryConfig {
 export interface DiffFile {
   filePath: string;
   addedLines: Set<number>;
+  removedLines?: string[];
+  deleted?: boolean;
 }
 
 export interface CodeUnit {
@@ -54,7 +58,9 @@ export interface CodeUnit {
     | 'queue-consumer'
     | 'catch-block'
     | 'span-name'
-    | 'metric-cardinality';
+    | 'metric-cardinality'
+    | 'pii-in-telemetry'
+    | 'broken-telemetry-refs';
   symbolName: string;
   framework: string;
   startLine: number;
@@ -67,6 +73,8 @@ export interface CodeUnit {
   spanNameRaw?: string;
   cardinalityLabels?: string[];
   cardinalityValues?: string[];
+  piiKeys?: string[];
+  piiValues?: string[];
 }
 
 export interface Finding {

@@ -59,6 +59,16 @@ telemetry:
     - "request.log."
 
 rules:
+  broken-telemetry-refs:
+    enabled: true
+    impact: high
+    description: "Removing or renaming a metric referenced by alerts, dashboards, or Terraform monitors breaks monitoring silently"
+
+  pii-in-telemetry:
+    enabled: true
+    impact: high
+    description: "PII, credentials, and auth headers must not be attached to spans, metrics, or structured logs"
+
   metric-cardinality:
     enabled: true
     impact: high

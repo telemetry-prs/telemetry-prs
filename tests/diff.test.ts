@@ -21,7 +21,7 @@ test('parsePatchAddedLines extracts added line numbers accurately', () => {
   assert.deepEqual([...added], [11, 12, 13]);
 });
 
-test('parseUnifiedDiff handles multiple files and skips deleted files', () => {
+test('parseUnifiedDiff handles multiple files and captures removed lines for deleted files', () => {
   const diff = [
     'diff --git a/src/old.ts b/src/old.ts',
     'deleted file mode 100644',
@@ -40,9 +40,12 @@ test('parseUnifiedDiff handles multiple files and skips deleted files', () => {
   ].join('\n');
 
   const files = parseUnifiedDiff(diff);
-  assert.equal(files.length, 1);
-  assert.equal(files[0]?.filePath, 'src/routes/orders.ts');
-  assert.deepEqual([...(files[0]?.addedLines ?? [])], [16, 17, 18]);
+  assert.equal(files.length, 2);
+  assert.equal(files[0]?.filePath, 'src/old.ts');
+  assert.equal(files[0]?.deleted, true);
+  assert.deepEqual(files[0]?.removedLines, ['const dead = true;']);
+  assert.equal(files[1]?.filePath, 'src/routes/orders.ts');
+  assert.deepEqual([...(files[1]?.addedLines ?? [])], [16, 17, 18]);
 });
 
 test('rangeTouchesAddedLines checks inclusive overlap', () => {

@@ -14,6 +14,7 @@ import type {
   TelemetryConfig,
 } from '../types.ts';
 import { extractCodeUnits } from './ast.ts';
+import { findBrokenTelemetryRefs } from './references.ts';
 
 export function shouldCheckFile(
   filePath: string,
@@ -70,6 +71,10 @@ function buildSuggestion(unit: CodeUnit): string {
       return `Call \`span.recordException(err)\`, emit a structured error log (\`logger.error({ err }, '...')\`), increment an error counter, or rethrow.`;
     case 'metric-cardinality':
       return `Remove unbounded identifiers from metric labels (keep them on trace spans or structured logs instead), use parameterized route templates (\`http.route\` / \`req.route.path\`), and pair with OpenTelemetry SDK Views or Collector attribute filters for runtime protection.`;
+    case 'pii-in-telemetry':
+      return `Remove or redact PII, credentials, and auth headers before emitting telemetry (use an opaque internal ID or hash, or configure an OpenTelemetry Collector redaction processor).`;
+    case 'broken-telemetry-refs':
+      return `Update referenced alert rules, dashboards, or Terraform monitors in the same PR (or keep emitting the old metric during migration).`;
     case 'span-name':
       switch (unit.spanNameIssue) {
         case 'high-cardinality':
@@ -115,6 +120,23 @@ function buildMessage(unit: CodeUnit, rule: RuleConfig, missing: SignalKind[]): 
       const detail = parts.length > 0 ? parts.join(' and ') : 'high-cardinality attributes';
       return `Metric call ${inlineCode(unit.symbolName)} uses ${detail}, which can explode active time series and monitoring costs.`;
     }
+    case 'pii-in-telemetry': {
+      const parts: string[] = [];
+      if (unit.piiKeys && unit.piiKeys.length > 0) {
+        parts.push(
+          `sensitive key${unit.piiKeys.length === 1 ? '' : 's'} ${formatList(unit.piiKeys.map(inlineCode), 'and')}`,
+        );
+      }
+      if (unit.piiValues && unit.piiValues.length > 0) {
+        parts.push(
+          `sensitive header/value${unit.piiValues.length === 1 ? '' : 's'} ${formatList(unit.piiValues.map(inlineCode), 'and')}`,
+        );
+      }
+      const detail = parts.length > 0 ? parts.join(' and ') : 'sensitive data';
+      return `Telemetry call ${inlineCode(unit.symbolName)} attaches ${detail}, risking PII or credential leakage.`;
+    }
+    case 'broken-telemetry-refs':
+      return `Metric ${inlineCode(unit.symbolName)} was removed or renamed while still referenced by observability alerts or dashboards.`;
     case 'span-name':
       switch (unit.spanNameIssue) {
         case 'high-cardinality':
@@ -148,6 +170,45 @@ const IMPACT_ORDER: Record<Impact, number> = {
   medium: 1,
   low: 2,
 };
+
+function finalizeReport(
+  checkedFiles: number,
+  checkedUnits: number,
+  findings: Finding[],
+): AnalysisReport {
+  findings.sort(
+    (a, b) =>
+      IMPACT_ORDER[a.impact] - IMPACT_ORDER[b.impact] ||
+      a.filePath.localeCompare(b.filePath) ||
+      a.line - b.line ||
+      a.ruleId.localeCompare(b.ruleId),
+  );
+
+  const highImpactCount = findings.filter((f) => f.impact === 'high').length;
+  const mediumImpactCount = findings.filter((f) => f.impact === 'medium').length;
+  const lowImpactCount = findings.filter((f) => f.impact === 'low').length;
+  const coverageGapCount = findings.filter(
+    (f) =>
+      f.kind !== 'span-name' &&
+      f.kind !== 'metric-cardinality' &&
+      f.kind !== 'pii-in-telemetry' &&
+      f.kind !== 'broken-telemetry-refs',
+  ).length;
+  const passedUnits = Math.max(0, checkedUnits - coverageGapCount);
+  const coveragePercent =
+    checkedUnits === 0 ? 100 : Math.round((passedUnits / checkedUnits) * 100);
+
+  return {
+    checkedFiles,
+    checkedUnits,
+    passedUnits,
+    coveragePercent,
+    findings,
+    highImpactCount,
+    mediumImpactCount,
+    lowImpactCount,
+  };
+}
 
 export function analyzeTargets(
   targets: AnalyzeTarget[],
@@ -216,7 +277,7 @@ export function analyzeTargets(
         continue;
       }
 
-      if (unit.kind === 'metric-cardinality') {
+      if (unit.kind === 'metric-cardinality' || unit.kind === 'pii-in-telemetry') {
         findings.push({
           filePath: target.filePath.replace(/\\/g, '/'),
           line: unit.startLine,
@@ -260,34 +321,7 @@ export function analyzeTargets(
     }
   }
 
-  findings.sort(
-    (a, b) =>
-      IMPACT_ORDER[a.impact] - IMPACT_ORDER[b.impact] ||
-      a.filePath.localeCompare(b.filePath) ||
-      a.line - b.line ||
-      a.ruleId.localeCompare(b.ruleId),
-  );
-
-  const highImpactCount = findings.filter((f) => f.impact === 'high').length;
-  const mediumImpactCount = findings.filter((f) => f.impact === 'medium').length;
-  const lowImpactCount = findings.filter((f) => f.impact === 'low').length;
-  const coverageGapCount = findings.filter(
-    (f) => f.kind !== 'span-name' && f.kind !== 'metric-cardinality',
-  ).length;
-  const passedUnits = Math.max(0, checkedUnits - coverageGapCount);
-  const coveragePercent =
-    checkedUnits === 0 ? 100 : Math.round((passedUnits / checkedUnits) * 100);
-
-  return {
-    checkedFiles,
-    checkedUnits,
-    passedUnits,
-    coveragePercent,
-    findings,
-    highImpactCount,
-    mediumImpactCount,
-    lowImpactCount,
-  };
+  return finalizeReport(checkedFiles, checkedUnits, findings);
 }
 
 export function analyzeDiffFiles(
@@ -298,6 +332,9 @@ export function analyzeDiffFiles(
   const targets: AnalyzeTarget[] = [];
 
   for (const df of diffFiles) {
+    if (df.deleted || df.addedLines.size === 0) {
+      continue;
+    }
     if (!shouldCheckFile(df.filePath, config)) {
       continue;
     }
@@ -313,7 +350,20 @@ export function analyzeDiffFiles(
     });
   }
 
-  const report = analyzeTargets(targets, config);
+  const baseReport = analyzeTargets(targets, config);
+  const brokenRefs = findBrokenTelemetryRefs(
+    cwd,
+    diffFiles.filter((df) => shouldCheckFile(df.filePath, config)),
+    config.rules['broken-telemetry-refs'],
+  );
+
+  const report =
+    brokenRefs.length > 0
+      ? finalizeReport(baseReport.checkedFiles, baseReport.checkedUnits, [
+          ...baseReport.findings,
+          ...brokenRefs,
+        ])
+      : baseReport;
   report.repoTelemetry = detectRepoTelemetry(cwd);
   return report;
 }
