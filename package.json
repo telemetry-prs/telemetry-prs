@@ -1,6 +1,6 @@
 {
   "name": "telemetry-prs",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "description": "Catch missing OpenTelemetry instrumentation in TypeScript/Node.js pull requests — fast, static, vendor-neutral, and 100% inside your CI.",
   "license": "MIT",

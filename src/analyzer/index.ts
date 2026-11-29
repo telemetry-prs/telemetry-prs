@@ -342,7 +342,13 @@ export function analyzeDiffFiles(
       continue;
     }
     const fullPath = path.resolve(cwd, df.filePath);
-    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+    let isFile = false;
+    try {
+      isFile = fs.statSync(fullPath).isFile();
+    } catch {
+      isFile = false;
+    }
+    if (!isFile) {
       continue;
     }
     const content = fs.readFileSync(fullPath, 'utf8');

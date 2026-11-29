@@ -353,3 +353,31 @@ test('broken-telemetry-refs flags wrangler.toml diffs that disable or remove obs
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CLI scan skips dangling symlinks without throwing ENOENT', () => {
+  const dir = makeTempDir('telemetry-prs-symlink-');
+  const cliPath = path.resolve(process.cwd(), 'src', 'cli.ts');
+  try {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'src', 'worker.ts'),
+      `new Worker('emails', async (job) => {\n  const payload = parseJob(job);\n  await sendMail(payload);\n});\n`,
+      'utf8',
+    );
+    fs.symlinkSync(path.join(dir, 'does-not-exist.ts'), path.join(dir, 'src', 'dangling.ts'));
+    fs.symlinkSync(path.join(dir, 'missing-dir'), path.join(dir, 'broken-dir'));
+
+    const scanRun = spawnSync(
+      process.execPath,
+      [cliPath, 'scan', dir, '--format', 'json'],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    assert.equal(scanRun.status, 0);
+    const report = JSON.parse(scanRun.stdout);
+    assert.equal(report.findings.length, 1);
+    assert.equal(report.findings[0]?.ruleId, 'queue-consumers');
+    assert.equal(report.findings[0]?.filePath, 'src/worker.ts');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1221,3 +1221,94 @@ async function runWorker(env: any, req: any, ctx: any, queue: any, target: { id:
     ],
   );
 });
+
+test('ignores ORM .set() and Queue.getInstance().add() in metric-cardinality while keeping 2-arg prom-client .set/.observe', () => {
+  const code = `
+async function updateRecords(db: any, tx: any, connection: any, constantsFile: any, userId: string, orderId: string) {
+  await db.update(userTable).set({ email: '', updatedAt: new Date() });
+  await tx.updateTable('album').set({ deletedAt: new Date() });
+  await connection.createQueryBuilder().update().set({ id: 2, updatedAt: new Date() });
+  constantsFile.getVariableDeclaration('X')?.set({ initializer: \`Symbol('\${userId}')\` });
+  await BatchActionQueue.getInstance()?.add(QueueJobs.Run, { id: randomUUID(), timestamp: new Date() });
+  await EvalExecutionQueue.getInstance({ shardingKey: userId })?.add(QueueName.Eval, { orgId: userId });
+
+  activeSessionsGauge.set({ user_id: userId }, 1);
+  orderDurationHistogram.observe({ orderId }, 0.42);
+}
+`;
+
+  const report = analyzeTargets(
+    [{ filePath: 'src/services/orders.ts', content: code }],
+    DEFAULT_CONFIG,
+  );
+
+  assert.deepEqual(
+    report.findings.map((f) => ({
+      ruleId: f.ruleId,
+      symbolName: f.symbolName,
+    })),
+    [
+      { ruleId: 'metric-cardinality', symbolName: 'activeSessionsGauge.set' },
+      { ruleId: 'metric-cardinality', symbolName: 'orderDurationHistogram.observe' },
+    ],
+  );
+});
+
+test('skips helper exports and frontend Web Workers in queue-consumers while keeping real async worker entrypoints', () => {
+  const workerHelpers = `
+export function isRetryMode(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  return normalized === 'normal' || normalized === 'guaranteed';
+}
+
+export function computeRetryDelayMs(attempt: number): number {
+  const base = 100 * Math.pow(2, attempt);
+  const jitter = Math.random() * base;
+  return Math.round(base + jitter);
+}
+
+export async function getBatchQueue(registry: any) {
+  const name = 'BatchQueue';
+  const existing = await registry.lookup(name);
+  return existing;
+}
+
+export async function execBatchJob(job: any) {
+  const payload = await loadBatch(job.data.id);
+  const saved = await persistBatch(payload);
+  return saved;
+}
+`;
+
+  const frontendWebWorker = `
+export async function hashFileWasm(file: File): Promise<string> {
+  const bytes = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Buffer.from(digest).toString('hex');
+}
+`;
+
+  const report = analyzeTargets(
+    [
+      { filePath: 'packages/server/src/workers/batch.ts', content: workerHelpers },
+      { filePath: 'web/src/lib/workers/hash-file.ts', content: frontendWebWorker },
+      { filePath: 'packages/server/src/workers/config/parse.ts', content: 'export async function loadWorkerConfig(env: any) {\n  const raw = await readCfg(env);\n  const parsed = JSON.parse(raw);\n  return parsed;\n}\n' },
+    ],
+    DEFAULT_CONFIG,
+  );
+
+  assert.deepEqual(
+    report.findings.map((f) => ({
+      filePath: f.filePath,
+      ruleId: f.ruleId,
+      symbolName: f.symbolName,
+    })),
+    [
+      {
+        filePath: 'packages/server/src/workers/batch.ts',
+        ruleId: 'queue-consumers',
+        symbolName: 'execBatchJob',
+      },
+    ],
+  );
+});

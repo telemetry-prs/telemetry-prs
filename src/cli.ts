@@ -41,7 +41,15 @@ function collectFilesRecursive(
   config: TelemetryConfig,
   out: string[],
 ): void {
-  const stat = fs.statSync(targetPath);
+  let stat: fs.Stats;
+  try {
+    stat = targetPath === rootDir ? fs.statSync(targetPath) : fs.lstatSync(targetPath);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink()) {
+    return;
+  }
   if (stat.isFile()) {
     const rel = path.relative(rootDir, targetPath).replace(/\\/g, '/');
     if (shouldCheckFile(rel, config)) {
@@ -49,9 +57,20 @@ function collectFilesRecursive(
     }
     return;
   }
+  if (!stat.isDirectory()) {
+    return;
+  }
 
-  for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(targetPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
     if (
+      entry.isSymbolicLink() ||
       entry.name === 'node_modules' ||
       entry.name === '.git' ||
       entry.name === '.yarn' ||

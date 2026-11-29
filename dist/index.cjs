@@ -244219,8 +244219,9 @@ var import_typescript2 = __toESM(require_typescript(), 1);
 // src/analyzer/signals.ts
 var import_typescript = __toESM(require_typescript(), 1);
 var IGNORE_RE = /telemetry-prs-ignore(?::\s*([a-z0-9-,\s]+))?/i;
-var NON_METRIC_RECEIVER_RE = /(?:^|[.\s])(queue|queues|set|map|headers|cookies|session|cache|searchparams|params|res|reply|response|req|request|formdata|classlist|list|items|errors|tags|flags|store|db|redis|client|socket|router|app)$/i;
-var NON_METRIC_SUFFIX_RE = /(queue|queues|set|map|headers|cookies|session|cache|list|params|store|storage|jar|bucket|state|registry|options|config|ctx|context)$/i;
+var NON_METRIC_RECEIVER_RE = /(?:^|[.\s])(queue|queues|set|map|headers|cookies|session|cache|searchparams|params|res|reply|response|req|request|formdata|classlist|list|items|errors|tags|flags|store|db|tx|trx|knex|prisma|drizzle|connection|database|repo|repository|manager|redis|client|socket|router|app)$/i;
+var NON_METRIC_SUFFIX_RE = /(queue|queues|set|map|headers|cookies|session|cache|list|params|store|storage|jar|bucket|state|registry|options|config|ctx|context|repo|repository|connection|database|manager)$/i;
+var NON_METRIC_CHAIN_RE = /\.(?:update|updateTable|insert|insertInto|deleteFrom|createQueryBuilder|getRepository|relation|where|of|getVariableDeclaration|getProperty|getMethod|rename|querySelector)\s*\(/i;
 var AMBIGUOUS_METRIC_METHODS = /* @__PURE__ */ new Set([".add(", ".set("]);
 var BARE_ERROR_FORWARD_CALLEES = /* @__PURE__ */ new Set([
   "next",
@@ -244296,8 +244297,12 @@ function matchesAnyPattern(text, patterns, caseInsensitive = false) {
 }
 function isNonMetricReceiver(receiverText) {
   const cleaned = receiverText.replace(/\?\.|!/g, ".").trim();
-  const lastSegment = cleaned.split(".").pop() ?? cleaned;
-  return NON_METRIC_RECEIVER_RE.test(cleaned) || NON_METRIC_SUFFIX_RE.test(lastSegment);
+  if (NON_METRIC_CHAIN_RE.test(cleaned)) {
+    return true;
+  }
+  const normalized = cleaned.replace(/\.getInstance\s*\([^)]*\)\s*$/i, "").replace(/\([^)]*\)\s*$/, "").trim();
+  const lastSegment = normalized.split(".").pop()?.trim() ?? normalized;
+  return NON_METRIC_RECEIVER_RE.test(normalized) || NON_METRIC_SUFFIX_RE.test(lastSegment);
 }
 function matchesMetricPattern(callText, receiverText, patterns) {
   for (const pattern of patterns) {
@@ -244441,8 +244446,11 @@ var NEST_HTTP_DECORATORS = /* @__PURE__ */ new Set([
 ]);
 var WORKER_DIR_RE = /(?:^|\/)(workers?|jobs?|consumers?|queues?)\//i;
 var WORKER_PACKAGE_ROOT_RE = /(?:^|\/)workers?\/(?:src|lib|app|utils|helpers)\//i;
+var FRONTEND_WORKER_DIR_RE = /(?:^|\/)(?:web|client|frontend|browser|public|ui|editor-ui)\//i;
+var WORKER_HELPER_SUBPATH_RE = /(?:^|\/)(?:workers?|jobs?|consumers?|queues?)\/(?:.*\/)?(?:utils?|helpers?|config|parse|types?|schema|constants?|limits?|common|shared|shared-utils|base|index|coordinator|__fixtures__|fixtures)(?:\/|\.[jt]sx?$)/i;
 var HTTP_ROUTE_DIR_RE = /(?:^|\/)(api|routes?|controllers?)\//i;
 var WORKER_NAME_RE = /^(process|consume|handle)[A-Z]\w*(Job|Message|Event|Task|Queue)$/;
+var WORKER_HELPER_NAME_RE = /^(?:is|has|can|should|get|set|init|create|make|build|parse|format|calc|compute|normalize|assert|check|validate|reset|register|unregister|select|ensure|prepare|queue|enqueue|add|require|generate|with|to|from|map|filter|apply|resolve|migrate|bootstrap|delete|remove|drop|destroy|close|stop|teardown|setup|configure|load|save|read|write|store|find|lookup|list|count|extract|convert|encode|decode|serialize|deserialize|wrap|unwrap|log|debug|warn|error)[A-Z]/;
 var CLOUDFLARE_PAGES_DIR_RE = /(?:^|\/)functions\//i;
 var CLOUDFLARE_PAGES_HANDLERS = /* @__PURE__ */ new Set([
   "onRequest",
@@ -244468,7 +244476,8 @@ var GENERIC_SPAN_NAMES = /* @__PURE__ */ new Set([
   "default"
 ]);
 var OTEL_METRIC_VALUE_ATTR_METHODS = /* @__PURE__ */ new Set(["add", "record"]);
-var PROM_METRIC_ATTR_METHODS = /* @__PURE__ */ new Set(["inc", "dec", "observe", "set", "labels"]);
+var PROM_METRIC_ONE_OR_TWO_ARG_METHODS = /* @__PURE__ */ new Set(["inc", "dec", "labels"]);
+var PROM_METRIC_TWO_ARG_LABEL_METHODS = /* @__PURE__ */ new Set(["set", "observe"]);
 var PROM_METRIC_CTORS = /* @__PURE__ */ new Set(["Counter", "Histogram", "Gauge", "Summary"]);
 var BROWSER_EXCLUDED_SERVER_PATH_RE = /(?:^|\/)(?:pages\/api|functions|lambdas|workers?|routes?|controllers?|handlers?)\/|(?:^|\/)route\.[jt]sx?$/i;
 var SERVER_IMPORT_RE = /^(?:node:|fs|path|http|https|http2|net|tls|crypto|stream|zlib|os|child_process|worker_threads|cluster|dgram|dns|express|fastify|koa|hono|@hapi\/|@nestjs\/|@trpc\/|bull|bullmq|kafkajs|amqplib|agenda|inngest|aws-lambda|@opentelemetry\/|prom-client|pino|winston|bunyan|dd-trace|hot-shots|playwright|puppeteer|jsdom|happy-dom)(?:\/|$)/;
@@ -244944,7 +244953,16 @@ function extractCodeUnits(filePath, sourceText, patterns) {
       foundSignals
     });
   };
-  const isWorkerFile = WORKER_DIR_RE.test(normalizedPath) && !WORKER_PACKAGE_ROOT_RE.test(normalizedPath) && !HTTP_ROUTE_DIR_RE.test(normalizedPath);
+  const isWorkerFile = WORKER_DIR_RE.test(normalizedPath) && !WORKER_PACKAGE_ROOT_RE.test(normalizedPath) && !FRONTEND_WORKER_DIR_RE.test(normalizedPath) && !WORKER_HELPER_SUBPATH_RE.test(normalizedPath) && !HTTP_ROUTE_DIR_RE.test(normalizedPath);
+  const isWorkerEntrypointExport = (name, fn) => {
+    if (WORKER_NAME_RE.test(name)) {
+      return true;
+    }
+    if (!isWorkerFile) {
+      return false;
+    }
+    return hasAsyncModifier(fn) && !WORKER_HELPER_NAME_RE.test(name);
+  };
   const isCloudflarePagesFile = CLOUDFLARE_PAGES_DIR_RE.test(normalizedPath);
   const isNextRouteFile = /(?:^|\/)route\.[jt]sx?$/i.test(normalizedPath);
   const isNextPagesApiFile = /(?:^|\/)pages\/api\/.+\.[jt]s$/i.test(normalizedPath);
@@ -245362,7 +245380,7 @@ function extractCodeUnits(filePath, sourceText, patterns) {
             node.body
           );
         }
-      } else if (hasExportModifier(node) && (isWorkerFile || WORKER_NAME_RE.test(fnName))) {
+      } else if (hasExportModifier(node) && isWorkerEntrypointExport(fnName, node)) {
         registerUnit(
           node,
           [node],
@@ -245459,7 +245477,7 @@ function extractCodeUnits(filePath, sourceText, patterns) {
               unwrapped.wrapperCalleeText
             );
           }
-        } else if (isWorkerFile || WORKER_NAME_RE.test(varName)) {
+        } else if (isWorkerEntrypointExport(varName, unwrapped.fn)) {
           registerUnit(
             unwrapped.fn,
             [unwrapped.fn, decl, node],
@@ -245675,7 +245693,7 @@ function extractCodeUnits(filePath, sourceText, patterns) {
               attrObj = candidate;
               framework = "opentelemetry";
             }
-          } else if (PROM_METRIC_ATTR_METHODS.has(methodName) && node.arguments.length >= 1) {
+          } else if (PROM_METRIC_ONE_OR_TWO_ARG_METHODS.has(methodName) && node.arguments.length >= 1 || PROM_METRIC_TWO_ARG_LABEL_METHODS.has(methodName) && node.arguments.length >= 2) {
             const candidate = unwrapExpression(node.arguments[0]);
             if (import_typescript2.default.isObjectLiteralExpression(candidate)) {
               attrObj = candidate;
@@ -246441,7 +246459,13 @@ function analyzeDiffFiles(cwd, diffFiles, config) {
       continue;
     }
     const fullPath = import_node_path4.default.resolve(cwd, df.filePath);
-    if (!import_node_fs3.default.existsSync(fullPath) || !import_node_fs3.default.statSync(fullPath).isFile()) {
+    let isFile = false;
+    try {
+      isFile = import_node_fs3.default.statSync(fullPath).isFile();
+    } catch {
+      isFile = false;
+    }
+    if (!isFile) {
       continue;
     }
     const content = import_node_fs3.default.readFileSync(fullPath, "utf8");
@@ -246870,7 +246894,7 @@ function buildSarifReport(report) {
         tool: {
           driver: {
             name: "Telemetry PRs",
-            version: "0.3.1",
+            version: "0.3.2",
             informationUri: "https://github.com/telemetry-prs/telemetry-prs",
             rules
           }

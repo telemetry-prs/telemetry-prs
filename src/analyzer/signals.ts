@@ -4,10 +4,13 @@ import type { RuleId, SignalKind, TelemetryPatterns } from '../types.ts';
 const IGNORE_RE = /telemetry-prs-ignore(?::\s*([a-z0-9-,\s]+))?/i;
 
 const NON_METRIC_RECEIVER_RE =
-  /(?:^|[.\s])(queue|queues|set|map|headers|cookies|session|cache|searchparams|params|res|reply|response|req|request|formdata|classlist|list|items|errors|tags|flags|store|db|redis|client|socket|router|app)$/i;
+  /(?:^|[.\s])(queue|queues|set|map|headers|cookies|session|cache|searchparams|params|res|reply|response|req|request|formdata|classlist|list|items|errors|tags|flags|store|db|tx|trx|knex|prisma|drizzle|connection|database|repo|repository|manager|redis|client|socket|router|app)$/i;
 
 const NON_METRIC_SUFFIX_RE =
-  /(queue|queues|set|map|headers|cookies|session|cache|list|params|store|storage|jar|bucket|state|registry|options|config|ctx|context)$/i;
+  /(queue|queues|set|map|headers|cookies|session|cache|list|params|store|storage|jar|bucket|state|registry|options|config|ctx|context|repo|repository|connection|database|manager)$/i;
+
+const NON_METRIC_CHAIN_RE =
+  /\.(?:update|updateTable|insert|insertInto|deleteFrom|createQueryBuilder|getRepository|relation|where|of|getVariableDeclaration|getProperty|getMethod|rename|querySelector)\s*\(/i;
 
 const AMBIGUOUS_METRIC_METHODS = new Set(['.add(', '.set(']);
 
@@ -106,9 +109,16 @@ function matchesAnyPattern(
 
 export function isNonMetricReceiver(receiverText: string): boolean {
   const cleaned = receiverText.replace(/\?\.|!/g, '.').trim();
-  const lastSegment = cleaned.split('.').pop() ?? cleaned;
+  if (NON_METRIC_CHAIN_RE.test(cleaned)) {
+    return true;
+  }
+  const normalized = cleaned
+    .replace(/\.getInstance\s*\([^)]*\)\s*$/i, '')
+    .replace(/\([^)]*\)\s*$/, '')
+    .trim();
+  const lastSegment = normalized.split('.').pop()?.trim() ?? normalized;
   return (
-    NON_METRIC_RECEIVER_RE.test(cleaned) ||
+    NON_METRIC_RECEIVER_RE.test(normalized) ||
     NON_METRIC_SUFFIX_RE.test(lastSegment)
   );
 }
