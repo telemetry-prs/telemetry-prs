@@ -298,3 +298,58 @@ test('broken-telemetry-refs catches renamed or removed metrics used in Prometheu
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('broken-telemetry-refs flags wrangler.toml diffs that disable or remove observability', () => {
+  const dir = makeTempDir('telemetry-prs-wrangler-');
+  const cliPath = path.resolve(process.cwd(), 'src', 'cli.ts');
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+
+    fs.mkdirSync(path.join(dir, 'worker'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'worker', 'wrangler.toml'),
+      'name = "sre-worker"\n\n[observability]\nenabled = true\nhead_sampling_rate = 1\n',
+      'utf8',
+    );
+    execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'enable wrangler observability'], { cwd: dir, stdio: 'ignore' });
+
+    fs.writeFileSync(
+      path.join(dir, 'worker', 'wrangler.toml'),
+      'name = "sre-worker"\n\n[observability]\nenabled = true\nhead_sampling_rate = 0.5\n',
+      'utf8',
+    );
+    execFileSync('git', ['add', 'worker/wrangler.toml'], { cwd: dir, stdio: 'ignore' });
+
+    const stillEnabledRun = spawnSync(
+      process.execPath,
+      [cliPath, 'check', '--staged', '--block-on', 'high', '--format', 'json'],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    assert.equal(stillEnabledRun.status, 0);
+    assert.equal(JSON.parse(stillEnabledRun.stdout).findings.length, 0);
+
+    fs.writeFileSync(
+      path.join(dir, 'worker', 'wrangler.toml'),
+      'name = "sre-worker"\n\n[observability]\nenabled = false\nhead_sampling_rate = 0.5\n',
+      'utf8',
+    );
+    execFileSync('git', ['add', 'worker/wrangler.toml'], { cwd: dir, stdio: 'ignore' });
+
+    const disabledRun = spawnSync(
+      process.execPath,
+      [cliPath, 'check', '--staged', '--block-on', 'high', '--format', 'json'],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    assert.equal(disabledRun.status, 1);
+    const report = JSON.parse(disabledRun.stdout);
+    assert.equal(report.highImpactCount, 1);
+    assert.equal(report.findings[0]?.ruleId, 'broken-telemetry-refs');
+    assert.equal(report.findings[0]?.impact, 'high');
+    assert.equal(report.findings[0]?.filePath, 'worker/wrangler.toml');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

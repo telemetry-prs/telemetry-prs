@@ -14,7 +14,10 @@ import type {
   TelemetryConfig,
 } from '../types.ts';
 import { extractCodeUnits } from './ast.ts';
-import { findBrokenTelemetryRefs } from './references.ts';
+import {
+  findBrokenTelemetryRefs,
+  findWranglerObservabilityDrift,
+} from './references.ts';
 
 export function shouldCheckFile(
   filePath: string,
@@ -351,11 +354,18 @@ export function analyzeDiffFiles(
   }
 
   const baseReport = analyzeTargets(targets, config);
-  const brokenRefs = findBrokenTelemetryRefs(
-    cwd,
-    diffFiles.filter((df) => shouldCheckFile(df.filePath, config)),
-    config.rules['broken-telemetry-refs'],
-  );
+  const brokenRefs = [
+    ...findBrokenTelemetryRefs(
+      cwd,
+      diffFiles.filter((df) => shouldCheckFile(df.filePath, config)),
+      config.rules['broken-telemetry-refs'],
+    ),
+    ...findWranglerObservabilityDrift(
+      cwd,
+      diffFiles,
+      config.rules['broken-telemetry-refs'],
+    ),
+  ];
 
   const report =
     brokenRefs.length > 0

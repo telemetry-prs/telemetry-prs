@@ -90,7 +90,7 @@ export function buildSarifReport(report: AnalysisReport): SarifLog {
         tool: {
           driver: {
             name: 'Telemetry PRs',
-            version: '0.3.0',
+            version: '0.3.1',
             informationUri: 'https://github.com/telemetry-prs/telemetry-prs',
             rules,
           },

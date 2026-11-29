@@ -220576,7 +220576,7 @@ var LAMBDA_DIR_RE = /(?:^|\/)(functions?|lambdas?|handlers?|api)\//i;
 var LAMBDA_TYPE_RE = /(Event|APIGateway|SQS|EventBridge|Scheduled)/;
 var LAMBDA_QUEUE_TYPE_RE = /(SQSEvent|SQSHandler|EventBridge|Scheduled)/i;
 var RESOLVER_FILE_RE = /resolver/i;
-var OTEL_SPAN_METHODS = /* @__PURE__ */ new Set(["startActiveSpan", "startSpan"]);
+var OTEL_SPAN_METHODS = /* @__PURE__ */ new Set(["startActiveSpan", "startSpan", "withSpan"]);
 var GENERIC_SPAN_NAMES = /* @__PURE__ */ new Set([
   "handler",
   "fn",
@@ -220625,9 +220625,57 @@ var BROWSER_OBSERVER_CTORS = /* @__PURE__ */ new Set([
 var HIGH_CARDINALITY_LABEL_KEY_RE = /^(?:id|uuid|guid|email|useremail|ip|clientip|ipaddress|remoteaddr|url|rawurl|fullurl|token|accesstoken|timestamp|createdat|errormessage|errmessage|stack|stacktrace|(?:user|customer|account|order|request|trace|span|session|correlation|job|invoice|payment|transaction|entity|record|item|member|org|organization|tenant)id)$/i;
 var HIGH_CARDINALITY_VALUE_RE = /\b(?:req|request)\.(?:url|originalUrl|path)\b|\b(?:err|error)\.(?:message|stack)\b|\bDate\.now\s*\(|\bnew\s+Date\s*\(|\b(?:crypto\.)?randomUUID\s*\(|\buuid(?:v[147])?\s*\(|\bMath\.random\s*\(/;
 var PII_KEY_RE = /^(?:password|passwd|pwd|secret|clientsecret|apikey|accesstoken|refreshtoken|authtoken|bearertoken|authorization|cookie|setcookie|ssn|socialsecurity|socialsecuritynumber|creditcard|cardnumber|cvv|cvc|pan|iban|email|useremail|customeremail|phone|phonenumber|mobilephone|dateofbirth|dob|privatekey|taxid)$/i;
-var PII_VALUE_RE = /\b(?:req|request)\.headers(?:\[['"`](?:authorization|cookie|x-api-key)['"`]\]|\.(?:authorization|cookie)\b|\.get\s*\(\s*['"`](?:authorization|cookie|x-api-key)['"`]\s*\))/i;
+var PII_VALUE_RE = /\b(?:req|request)\.headers(?:\[['"`](?:authorization|cookie|x-api-key|cf-access-jwt-assertion)['"`]\]|\.(?:authorization|cookie)\b|\.get\s*\(\s*['"`](?:authorization|cookie|x-api-key|cf-access-jwt-assertion)['"`]\s*\))|\b(?:process\.)?env(?:\.[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS)\b|\.(?:PRIVATE_[A-Z0-9_]+|OWNER_EMAIL)\b|\[['"`][A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|PRIVATE_[A-Z0-9_]+|OWNER_EMAIL)['"`]\])/i;
 var LOGGER_RECEIVER_RE = /(?:^|\.)(?:logger|log)$/i;
 var LOGGER_METHODS = /* @__PURE__ */ new Set(["trace", "debug", "info", "warn", "error", "fatal"]);
+var CONSOLE_LOG_METHODS = /* @__PURE__ */ new Set(["log", "info", "warn", "error", "debug"]);
+var BENIGN_PROMISE_CATCH_RE = /\.(?:json|text|arrayBuffer|blob|close|disconnect|destroy|quit|abort|unlink|obliterate|rm)\s*\([^)]*\)$|JSON\.parse\s*\(/;
+function isEmptyPromiseCatchBody(fn) {
+  if (!import_typescript2.default.isBlock(fn.body)) {
+    return false;
+  }
+  if (fn.body.statements.length === 0) {
+    return true;
+  }
+  if (fn.body.statements.length === 1) {
+    const stmt = fn.body.statements[0];
+    return import_typescript2.default.isReturnStatement(stmt) && !stmt.expression;
+  }
+  return false;
+}
+function isConstantFallbackPromiseCatchBody(sourceFile, fn) {
+  const constantRe = /^(?:null|undefined|false|void\s+0|\[\]|\(\{\}\)|\{\})$/;
+  if (import_typescript2.default.isBlock(fn.body)) {
+    if (fn.body.statements.length !== 1) {
+      return false;
+    }
+    const stmt = fn.body.statements[0];
+    if (!import_typescript2.default.isReturnStatement(stmt) || !stmt.expression) {
+      return false;
+    }
+    return constantRe.test(stmt.expression.getText(sourceFile).trim());
+  }
+  return constantRe.test(fn.body.getText(sourceFile).trim());
+}
+function isDiscardedPromiseCatch(sourceFile, callNode) {
+  let current = callNode;
+  while (current.parent) {
+    const parent = current.parent;
+    if (import_typescript2.default.isParenthesizedExpression(parent) || import_typescript2.default.isAwaitExpression(parent)) {
+      current = parent;
+      continue;
+    }
+    if (import_typescript2.default.isVoidExpression(parent) || import_typescript2.default.isExpressionStatement(parent)) {
+      return true;
+    }
+    if (import_typescript2.default.isCallExpression(parent)) {
+      const calleeText = parent.expression.getText(sourceFile);
+      return /(?:^|\.)waitUntil$/.test(calleeText);
+    }
+    return false;
+  }
+  return false;
+}
 function isPiiKey(raw) {
   return PII_KEY_RE.test(normalizeMetricLabelKey(raw));
 }
@@ -221705,6 +221753,33 @@ function extractCodeUnits(filePath, sourceText, patterns) {
           spanNameIssue: issue,
           spanNameRaw: raw
         });
+        if (calleeName === "withSpan" && node.arguments.length >= 2) {
+          const maybeAttrs = unwrapExpression(node.arguments[1]);
+          if (import_typescript2.default.isObjectLiteralExpression(maybeAttrs)) {
+            const pii = inspectPiiObject(sourceFile, maybeAttrs);
+            if (pii.keys.length > 0 || pii.values.length > 0) {
+              const range2 = getLineRange(sourceFile, node);
+              const piiIgnored = hasIgnoreDirective(
+                sourceFile,
+                [node, maybeAttrs, findEnclosingStatement(node)],
+                "pii-in-telemetry"
+              );
+              units.push({
+                ruleId: "pii-in-telemetry",
+                kind: "pii-in-telemetry",
+                symbolName: `${calleeName}(${raw})`,
+                framework: "opentelemetry",
+                startLine: range2.startLine,
+                endLine: range2.endLine,
+                lineCount: Math.max(1, range2.endLine - range2.startLine + 1),
+                ignored: piiIgnored,
+                foundSignals: [],
+                piiKeys: pii.keys,
+                piiValues: pii.values
+              });
+            }
+          }
+        }
       }
       if (import_typescript2.default.isPropertyAccessExpression(node.expression)) {
         const methodName = node.expression.name.text;
@@ -221833,35 +221908,94 @@ function extractCodeUnits(filePath, sourceText, patterns) {
             }
           }
         } else if (LOGGER_RECEIVER_RE.test(receiverText) && LOGGER_METHODS.has(methodName)) {
+          const allKeys = /* @__PURE__ */ new Set();
+          const allValues = /* @__PURE__ */ new Set();
           for (const rawArg of node.arguments) {
-            const objArg = unwrapExpression(rawArg);
-            if (!import_typescript2.default.isObjectLiteralExpression(objArg)) {
-              continue;
+            const argExpr = unwrapExpression(rawArg);
+            if (import_typescript2.default.isObjectLiteralExpression(argExpr)) {
+              const pii = inspectPiiObject(sourceFile, argExpr);
+              for (const k of pii.keys) allKeys.add(k);
+              for (const v of pii.values) allValues.add(v);
+            } else {
+              const argText = rawArg.getText(sourceFile);
+              if (PII_VALUE_RE.test(argText)) {
+                allValues.add(argText);
+              }
             }
-            const pii = inspectPiiObject(sourceFile, objArg);
-            if (pii.keys.length > 0 || pii.values.length > 0) {
-              const { startLine, endLine } = getLineRange(sourceFile, node);
-              const anchorNodes = [node, objArg, findEnclosingStatement(node)];
-              const ignored = hasIgnoreDirective(
-                sourceFile,
-                anchorNodes,
-                "pii-in-telemetry"
-              );
-              units.push({
-                ruleId: "pii-in-telemetry",
-                kind: "pii-in-telemetry",
-                symbolName: `${receiverText}.${methodName}`,
-                framework: "structured-log",
-                startLine,
-                endLine,
-                lineCount: Math.max(1, endLine - startLine + 1),
-                ignored,
-                foundSignals: [],
-                piiKeys: pii.keys,
-                piiValues: pii.values
-              });
-              break;
+          }
+          if (allKeys.size > 0 || allValues.size > 0) {
+            const { startLine, endLine } = getLineRange(sourceFile, node);
+            const anchorNodes = [node, findEnclosingStatement(node)];
+            const ignored = hasIgnoreDirective(
+              sourceFile,
+              anchorNodes,
+              "pii-in-telemetry"
+            );
+            units.push({
+              ruleId: "pii-in-telemetry",
+              kind: "pii-in-telemetry",
+              symbolName: `${receiverText}.${methodName}`,
+              framework: "structured-log",
+              startLine,
+              endLine,
+              lineCount: Math.max(1, endLine - startLine + 1),
+              ignored,
+              foundSignals: [],
+              piiKeys: Array.from(allKeys),
+              piiValues: Array.from(allValues)
+            });
+          }
+        } else if (receiverText === "console" && CONSOLE_LOG_METHODS.has(methodName)) {
+          const leakedValues = /* @__PURE__ */ new Set();
+          for (const rawArg of node.arguments) {
+            const argText = rawArg.getText(sourceFile);
+            if (PII_VALUE_RE.test(argText)) {
+              leakedValues.add(argText);
             }
+          }
+          if (leakedValues.size > 0) {
+            const { startLine, endLine } = getLineRange(sourceFile, node);
+            const ignored = hasIgnoreDirective(
+              sourceFile,
+              [node, findEnclosingStatement(node)],
+              "pii-in-telemetry"
+            );
+            units.push({
+              ruleId: "pii-in-telemetry",
+              kind: "pii-in-telemetry",
+              symbolName: `console.${methodName}`,
+              framework: "console",
+              startLine,
+              endLine,
+              lineCount: Math.max(1, endLine - startLine + 1),
+              ignored,
+              foundSignals: [],
+              piiKeys: [],
+              piiValues: Array.from(leakedValues)
+            });
+          }
+        } else if (methodName === "catch" && node.arguments.length === 1 && import_typescript2.default.isCallExpression(unwrapExpression(node.expression.expression)) && !BENIGN_PROMISE_CATCH_RE.test(receiverText)) {
+          const unwrapped = unwrapFunctionArg(sourceFile, node.arguments[0]);
+          const isSilentCatch = unwrapped !== null && (isEmptyPromiseCatchBody(unwrapped.fn) || isConstantFallbackPromiseCatchBody(sourceFile, unwrapped.fn) && isDiscardedPromiseCatch(sourceFile, node));
+          if (unwrapped && isSilentCatch) {
+            const { startLine, endLine } = getLineRange(sourceFile, node);
+            const ignored = hasIgnoreDirective(
+              sourceFile,
+              [node, unwrapped.fn, findEnclosingStatement(node)],
+              "error-swallowing"
+            );
+            units.push({
+              ruleId: "error-swallowing",
+              kind: "catch-block",
+              symbolName: ".catch()",
+              framework: "typescript",
+              startLine,
+              endLine,
+              lineCount: Math.max(1, endLine - startLine + 1),
+              ignored,
+              foundSignals: [],
+              rethrows: false
+            });
           }
         }
       }
@@ -222031,6 +222165,74 @@ function buildMetricSearchRegex(metricName) {
   const variants = Array.from(/* @__PURE__ */ new Set([metricName, normalizedProm]));
   const body = variants.map((v) => `${escapeRegExp(v)}(?:_(?:total|bucket|count|sum))?`).join("|");
   return new RegExp(`(?<![a-zA-Z0-9_.-])(?:${body})(?![a-zA-Z0-9_.-])`);
+}
+var WRANGLER_FILENAMES2 = /* @__PURE__ */ new Set(["wrangler.toml", "wrangler.json", "wrangler.jsonc"]);
+function wranglerContentHasObservabilityEnabled(filePath, content) {
+  if (filePath.endsWith(".toml")) {
+    const sections = content.split(/(?:^|\r?\n)(?=\[)/);
+    for (const section of sections) {
+      const trimmed = section.trim();
+      if (!/^\[observability(?:\.[^\]]+)?\]/i.test(trimmed)) {
+        continue;
+      }
+      if (/^\s*enabled\s*=\s*true\b/im.test(trimmed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return /"observability"\s*:\s*\{[\s\S]*?"enabled"\s*:\s*true/i.test(content);
+}
+function findWranglerObservabilityDrift(cwd, diffFiles, rule) {
+  if (!rule.enabled) {
+    return [];
+  }
+  const findings = [];
+  for (const df of diffFiles) {
+    if (!df.removedLines || df.removedLines.length === 0) {
+      continue;
+    }
+    const baseName = import_node_path3.default.basename(df.filePath).toLowerCase();
+    if (!WRANGLER_FILENAMES2.has(baseName)) {
+      continue;
+    }
+    const removedText = df.removedLines.join("\n");
+    const removedObservabilitySignal = /\[observability(?:\.[^\]]+)?\]|"observability"|\benabled\s*=\s*true\b|"enabled"\s*:\s*true/i.test(
+      removedText
+    );
+    if (!removedObservabilitySignal) {
+      continue;
+    }
+    let currentEnabled = false;
+    if (!df.deleted) {
+      const fullPath = import_node_path3.default.resolve(cwd, df.filePath);
+      if (import_node_fs2.default.existsSync(fullPath) && import_node_fs2.default.statSync(fullPath).isFile()) {
+        const currentContent = import_node_fs2.default.readFileSync(fullPath, "utf8");
+        currentEnabled = wranglerContentHasObservabilityEnabled(df.filePath, currentContent);
+      }
+    }
+    if (currentEnabled) {
+      continue;
+    }
+    const firstLine = df.addedLines.size > 0 ? Math.min(...Array.from(df.addedLines)) : 1;
+    findings.push({
+      filePath: df.filePath.replace(/\\/g, "/"),
+      line: firstLine,
+      endLine: firstLine,
+      ruleId: "broken-telemetry-refs",
+      impact: rule.impact,
+      kind: "broken-telemetry-refs",
+      symbolName: `${baseName} [observability]`,
+      framework: "cloudflare-workers",
+      requiredSignals: [],
+      matchMode: "any",
+      foundSignals: [],
+      missingSignals: [],
+      message: `Cloudflare observability was disabled or removed in \`${df.filePath.replace(/\\/g, "/")}\`.`,
+      suggestion: `Keep \`[observability] enabled = true\` (and \`[observability.traces]\` if tracing is expected) in \`${baseName}\` so Worker logs and traces keep exporting.`
+    });
+  }
+  return findings;
 }
 function findBrokenTelemetryRefs(cwd, diffFiles, rule) {
   if (!rule.enabled) {
@@ -222368,11 +222570,18 @@ function analyzeDiffFiles(cwd, diffFiles, config) {
     });
   }
   const baseReport = analyzeTargets(targets, config);
-  const brokenRefs = findBrokenTelemetryRefs(
-    cwd,
-    diffFiles.filter((df) => shouldCheckFile(df.filePath, config)),
-    config.rules["broken-telemetry-refs"]
-  );
+  const brokenRefs = [
+    ...findBrokenTelemetryRefs(
+      cwd,
+      diffFiles.filter((df) => shouldCheckFile(df.filePath, config)),
+      config.rules["broken-telemetry-refs"]
+    ),
+    ...findWranglerObservabilityDrift(
+      cwd,
+      diffFiles,
+      config.rules["broken-telemetry-refs"]
+    )
+  ];
   const report = brokenRefs.length > 0 ? finalizeReport(baseReport.checkedFiles, baseReport.checkedUnits, [
     ...baseReport.findings,
     ...brokenRefs
@@ -222986,7 +223195,7 @@ function buildSarifReport(report) {
         tool: {
           driver: {
             name: "Telemetry PRs",
-            version: "0.3.0",
+            version: "0.3.1",
             informationUri: "https://github.com/telemetry-prs/telemetry-prs",
             rules
           }

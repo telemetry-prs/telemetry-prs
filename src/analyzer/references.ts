@@ -167,6 +167,89 @@ function buildMetricSearchRegex(metricName: string): RegExp {
   return new RegExp(`(?<![a-zA-Z0-9_.-])(?:${body})(?![a-zA-Z0-9_.-])`);
 }
 
+const WRANGLER_FILENAMES = new Set(['wrangler.toml', 'wrangler.json', 'wrangler.jsonc']);
+
+function wranglerContentHasObservabilityEnabled(filePath: string, content: string): boolean {
+  if (filePath.endsWith('.toml')) {
+    const sections = content.split(/(?:^|\r?\n)(?=\[)/);
+    for (const section of sections) {
+      const trimmed = section.trim();
+      if (!/^\[observability(?:\.[^\]]+)?\]/i.test(trimmed)) {
+        continue;
+      }
+      if (/^\s*enabled\s*=\s*true\b/im.test(trimmed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return /"observability"\s*:\s*\{[\s\S]*?"enabled"\s*:\s*true/i.test(content);
+}
+
+export function findWranglerObservabilityDrift(
+  cwd: string,
+  diffFiles: DiffFile[],
+  rule: RuleConfig,
+): Finding[] {
+  if (!rule.enabled) {
+    return [];
+  }
+
+  const findings: Finding[] = [];
+
+  for (const df of diffFiles) {
+    if (!df.removedLines || df.removedLines.length === 0) {
+      continue;
+    }
+    const baseName = path.basename(df.filePath).toLowerCase();
+    if (!WRANGLER_FILENAMES.has(baseName)) {
+      continue;
+    }
+
+    const removedText = df.removedLines.join('\n');
+    const removedObservabilitySignal =
+      /\[observability(?:\.[^\]]+)?\]|"observability"|\benabled\s*=\s*true\b|"enabled"\s*:\s*true/i.test(
+        removedText,
+      );
+    if (!removedObservabilitySignal) {
+      continue;
+    }
+
+    let currentEnabled = false;
+    if (!df.deleted) {
+      const fullPath = path.resolve(cwd, df.filePath);
+      if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+        const currentContent = fs.readFileSync(fullPath, 'utf8');
+        currentEnabled = wranglerContentHasObservabilityEnabled(df.filePath, currentContent);
+      }
+    }
+
+    if (currentEnabled) {
+      continue;
+    }
+
+    const firstLine = df.addedLines.size > 0 ? Math.min(...Array.from(df.addedLines)) : 1;
+    findings.push({
+      filePath: df.filePath.replace(/\\/g, '/'),
+      line: firstLine,
+      endLine: firstLine,
+      ruleId: 'broken-telemetry-refs',
+      impact: rule.impact,
+      kind: 'broken-telemetry-refs',
+      symbolName: `${baseName} [observability]`,
+      framework: 'cloudflare-workers',
+      requiredSignals: [],
+      matchMode: 'any',
+      foundSignals: [],
+      missingSignals: [],
+      message: `Cloudflare observability was disabled or removed in \`${df.filePath.replace(/\\/g, '/')}\`.`,
+      suggestion: `Keep \`[observability] enabled = true\` (and \`[observability.traces]\` if tracing is expected) in \`${baseName}\` so Worker logs and traces keep exporting.`,
+    });
+  }
+
+  return findings;
+}
+
 export function findBrokenTelemetryRefs(
   cwd: string,
   diffFiles: DiffFile[],

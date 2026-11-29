@@ -1174,3 +1174,50 @@ function handleAuth(span: any, req: any, user: any) {
   assert.ok(piiFindings[2]?.message.includes('`ssn`'));
   assert.ok(piiFindings[3]?.message.includes('`credit_card`'));
 });
+
+test('checks withSpan wide-event names and attrs, env secret leaks, and silent Promise .catch swallowers', () => {
+  const code = `
+async function runWorker(env: any, req: any, ctx: any, queue: any, target: { id: string }) {
+  await withSpan(\`check.\${target.id}\`, { email: env.OWNER_EMAIL, ok: true }, async (span: any) => {
+    logger.info('debug target', { secret: env.PRIVATE_TARGETS });
+    console.log('key', env.RESEND_API_KEY);
+    console.log('healthy', target.id);
+    span.setAttribute('jwt', req.headers.get('cf-access-jwt-assertion'));
+  });
+
+  await notifyWebhook(target).catch(() => {});
+  await purgeCache(target).catch(() => null);
+  ctx.waitUntil(sendMetric(target).catch(() => null));
+  const workers = await queue.getWorkers().catch(() => null);
+  const firstError = new Promise<never>((_, reject) => queue.once('error', reject));
+  firstError.catch(() => undefined);
+  await queue.close().catch(() => undefined);
+  const body = await req.json().catch(() => null);
+  const res = await checkTarget(target).catch((e: unknown) => ({ ok: false, error: String(e) }));
+  return { body, res, workers };
+}
+`;
+
+  const report = analyzeTargets(
+    [{ filePath: 'worker/src/runner.ts', content: code }],
+    DEFAULT_CONFIG,
+  );
+
+  assert.deepEqual(
+    report.findings.map((f) => ({
+      ruleId: f.ruleId,
+      impact: f.impact,
+      symbolName: f.symbolName,
+    })),
+    [
+      { ruleId: 'otel-naming', impact: 'high', symbolName: 'withSpan(`check.${target.id}`)' },
+      { ruleId: 'pii-in-telemetry', impact: 'high', symbolName: 'withSpan(`check.${target.id}`)' },
+      { ruleId: 'pii-in-telemetry', impact: 'high', symbolName: 'logger.info' },
+      { ruleId: 'pii-in-telemetry', impact: 'high', symbolName: 'console.log' },
+      { ruleId: 'pii-in-telemetry', impact: 'high', symbolName: 'span.setAttribute' },
+      { ruleId: 'error-swallowing', impact: 'medium', symbolName: '.catch()' },
+      { ruleId: 'error-swallowing', impact: 'medium', symbolName: '.catch()' },
+      { ruleId: 'error-swallowing', impact: 'medium', symbolName: '.catch()' },
+    ],
+  );
+});

@@ -64,7 +64,7 @@ const LAMBDA_TYPE_RE = /(Event|APIGateway|SQS|EventBridge|Scheduled)/;
 const LAMBDA_QUEUE_TYPE_RE = /(SQSEvent|SQSHandler|EventBridge|Scheduled)/i;
 const RESOLVER_FILE_RE = /resolver/i;
 
-const OTEL_SPAN_METHODS = new Set(['startActiveSpan', 'startSpan']);
+const OTEL_SPAN_METHODS = new Set(['startActiveSpan', 'startSpan', 'withSpan']);
 const GENERIC_SPAN_NAMES = new Set([
   'handler',
   'fn',
@@ -129,10 +129,65 @@ const PII_KEY_RE =
   /^(?:password|passwd|pwd|secret|clientsecret|apikey|accesstoken|refreshtoken|authtoken|bearertoken|authorization|cookie|setcookie|ssn|socialsecurity|socialsecuritynumber|creditcard|cardnumber|cvv|cvc|pan|iban|email|useremail|customeremail|phone|phonenumber|mobilephone|dateofbirth|dob|privatekey|taxid)$/i;
 
 const PII_VALUE_RE =
-  /\b(?:req|request)\.headers(?:\[['"`](?:authorization|cookie|x-api-key)['"`]\]|\.(?:authorization|cookie)\b|\.get\s*\(\s*['"`](?:authorization|cookie|x-api-key)['"`]\s*\))/i;
+  /\b(?:req|request)\.headers(?:\[['"`](?:authorization|cookie|x-api-key|cf-access-jwt-assertion)['"`]\]|\.(?:authorization|cookie)\b|\.get\s*\(\s*['"`](?:authorization|cookie|x-api-key|cf-access-jwt-assertion)['"`]\s*\))|\b(?:process\.)?env(?:\.[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS)\b|\.(?:PRIVATE_[A-Z0-9_]+|OWNER_EMAIL)\b|\[['"`][A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|PRIVATE_[A-Z0-9_]+|OWNER_EMAIL)['"`]\])/i;
 
 const LOGGER_RECEIVER_RE = /(?:^|\.)(?:logger|log)$/i;
 const LOGGER_METHODS = new Set(['trace', 'debug', 'info', 'warn', 'error', 'fatal']);
+const CONSOLE_LOG_METHODS = new Set(['log', 'info', 'warn', 'error', 'debug']);
+const BENIGN_PROMISE_CATCH_RE =
+  /\.(?:json|text|arrayBuffer|blob|close|disconnect|destroy|quit|abort|unlink|obliterate|rm)\s*\([^)]*\)$|JSON\.parse\s*\(/;
+
+function isEmptyPromiseCatchBody(fn: ts.ArrowFunction | ts.FunctionExpression): boolean {
+  if (!ts.isBlock(fn.body)) {
+    return false;
+  }
+  if (fn.body.statements.length === 0) {
+    return true;
+  }
+  if (fn.body.statements.length === 1) {
+    const stmt = fn.body.statements[0]!;
+    return ts.isReturnStatement(stmt) && !stmt.expression;
+  }
+  return false;
+}
+
+function isConstantFallbackPromiseCatchBody(
+  sourceFile: ts.SourceFile,
+  fn: ts.ArrowFunction | ts.FunctionExpression,
+): boolean {
+  const constantRe = /^(?:null|undefined|false|void\s+0|\[\]|\(\{\}\)|\{\})$/;
+  if (ts.isBlock(fn.body)) {
+    if (fn.body.statements.length !== 1) {
+      return false;
+    }
+    const stmt = fn.body.statements[0]!;
+    if (!ts.isReturnStatement(stmt) || !stmt.expression) {
+      return false;
+    }
+    return constantRe.test(stmt.expression.getText(sourceFile).trim());
+  }
+  return constantRe.test(fn.body.getText(sourceFile).trim());
+}
+
+function isDiscardedPromiseCatch(sourceFile: ts.SourceFile, callNode: ts.CallExpression): boolean {
+  let current: ts.Node = callNode;
+  while (current.parent) {
+    const parent = current.parent;
+    if (ts.isParenthesizedExpression(parent) || ts.isAwaitExpression(parent)) {
+      current = parent;
+      continue;
+    }
+    if (ts.isVoidExpression(parent) || ts.isExpressionStatement(parent)) {
+      return true;
+    }
+    if (ts.isCallExpression(parent)) {
+      const calleeText = parent.expression.getText(sourceFile);
+      return /(?:^|\.)waitUntil$/.test(calleeText);
+    }
+    return false;
+  }
+  return false;
+}
 
 function isPiiKey(raw: string): boolean {
   return PII_KEY_RE.test(normalizeMetricLabelKey(raw));
@@ -1436,6 +1491,34 @@ export function extractCodeUnits(
           spanNameIssue: issue,
           spanNameRaw: raw,
         });
+
+        if (calleeName === 'withSpan' && node.arguments.length >= 2) {
+          const maybeAttrs = unwrapExpression(node.arguments[1]!);
+          if (ts.isObjectLiteralExpression(maybeAttrs)) {
+            const pii = inspectPiiObject(sourceFile, maybeAttrs);
+            if (pii.keys.length > 0 || pii.values.length > 0) {
+              const range = getLineRange(sourceFile, node);
+              const piiIgnored = hasIgnoreDirective(
+                sourceFile,
+                [node, maybeAttrs, findEnclosingStatement(node)],
+                'pii-in-telemetry',
+              );
+              units.push({
+                ruleId: 'pii-in-telemetry',
+                kind: 'pii-in-telemetry',
+                symbolName: `${calleeName}(${raw})`,
+                framework: 'opentelemetry',
+                startLine: range.startLine,
+                endLine: range.endLine,
+                lineCount: Math.max(1, range.endLine - range.startLine + 1),
+                ignored: piiIgnored,
+                foundSignals: [],
+                piiKeys: pii.keys,
+                piiValues: pii.values,
+              });
+            }
+          }
+        }
       }
 
       if (ts.isPropertyAccessExpression(node.expression)) {
@@ -1583,35 +1666,106 @@ export function extractCodeUnits(
           LOGGER_RECEIVER_RE.test(receiverText) &&
           LOGGER_METHODS.has(methodName)
         ) {
+          const allKeys = new Set<string>();
+          const allValues = new Set<string>();
           for (const rawArg of node.arguments) {
-            const objArg = unwrapExpression(rawArg);
-            if (!ts.isObjectLiteralExpression(objArg)) {
-              continue;
+            const argExpr = unwrapExpression(rawArg);
+            if (ts.isObjectLiteralExpression(argExpr)) {
+              const pii = inspectPiiObject(sourceFile, argExpr);
+              for (const k of pii.keys) allKeys.add(k);
+              for (const v of pii.values) allValues.add(v);
+            } else {
+              const argText = rawArg.getText(sourceFile);
+              if (PII_VALUE_RE.test(argText)) {
+                allValues.add(argText);
+              }
             }
-            const pii = inspectPiiObject(sourceFile, objArg);
-            if (pii.keys.length > 0 || pii.values.length > 0) {
-              const { startLine, endLine } = getLineRange(sourceFile, node);
-              const anchorNodes = [node, objArg, findEnclosingStatement(node)];
-              const ignored = hasIgnoreDirective(
-                sourceFile,
-                anchorNodes,
-                'pii-in-telemetry',
-              );
-              units.push({
-                ruleId: 'pii-in-telemetry',
-                kind: 'pii-in-telemetry',
-                symbolName: `${receiverText}.${methodName}`,
-                framework: 'structured-log',
-                startLine,
-                endLine,
-                lineCount: Math.max(1, endLine - startLine + 1),
-                ignored,
-                foundSignals: [],
-                piiKeys: pii.keys,
-                piiValues: pii.values,
-              });
-              break;
+          }
+          if (allKeys.size > 0 || allValues.size > 0) {
+            const { startLine, endLine } = getLineRange(sourceFile, node);
+            const anchorNodes = [node, findEnclosingStatement(node)];
+            const ignored = hasIgnoreDirective(
+              sourceFile,
+              anchorNodes,
+              'pii-in-telemetry',
+            );
+            units.push({
+              ruleId: 'pii-in-telemetry',
+              kind: 'pii-in-telemetry',
+              symbolName: `${receiverText}.${methodName}`,
+              framework: 'structured-log',
+              startLine,
+              endLine,
+              lineCount: Math.max(1, endLine - startLine + 1),
+              ignored,
+              foundSignals: [],
+              piiKeys: Array.from(allKeys),
+              piiValues: Array.from(allValues),
+            });
+          }
+        } else if (
+          receiverText === 'console' &&
+          CONSOLE_LOG_METHODS.has(methodName)
+        ) {
+          const leakedValues = new Set<string>();
+          for (const rawArg of node.arguments) {
+            const argText = rawArg.getText(sourceFile);
+            if (PII_VALUE_RE.test(argText)) {
+              leakedValues.add(argText);
             }
+          }
+          if (leakedValues.size > 0) {
+            const { startLine, endLine } = getLineRange(sourceFile, node);
+            const ignored = hasIgnoreDirective(
+              sourceFile,
+              [node, findEnclosingStatement(node)],
+              'pii-in-telemetry',
+            );
+            units.push({
+              ruleId: 'pii-in-telemetry',
+              kind: 'pii-in-telemetry',
+              symbolName: `console.${methodName}`,
+              framework: 'console',
+              startLine,
+              endLine,
+              lineCount: Math.max(1, endLine - startLine + 1),
+              ignored,
+              foundSignals: [],
+              piiKeys: [],
+              piiValues: Array.from(leakedValues),
+            });
+          }
+        } else if (
+          methodName === 'catch' &&
+          node.arguments.length === 1 &&
+          ts.isCallExpression(unwrapExpression(node.expression.expression)) &&
+          !BENIGN_PROMISE_CATCH_RE.test(receiverText)
+        ) {
+          const unwrapped = unwrapFunctionArg(sourceFile, node.arguments[0]!);
+          const isSilentCatch =
+            unwrapped !== null &&
+            (isEmptyPromiseCatchBody(unwrapped.fn) ||
+              (isConstantFallbackPromiseCatchBody(sourceFile, unwrapped.fn) &&
+                isDiscardedPromiseCatch(sourceFile, node)));
+          if (unwrapped && isSilentCatch) {
+            const { startLine, endLine } = getLineRange(sourceFile, node);
+            const ignored = hasIgnoreDirective(
+              sourceFile,
+              [node, unwrapped.fn, findEnclosingStatement(node)],
+              'error-swallowing',
+            );
+            units.push({
+              ruleId: 'error-swallowing',
+              kind: 'catch-block',
+              symbolName: '.catch()',
+              framework: 'typescript',
+              startLine,
+              endLine,
+              lineCount: Math.max(1, endLine - startLine + 1),
+              ignored,
+              foundSignals: [],
+              rethrows: false,
+            });
           }
         }
       }
