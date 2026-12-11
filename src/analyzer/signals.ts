@@ -259,6 +259,34 @@ export function blockRethrows(
   return handled;
 }
 
+function soleReturnValue(block?: ts.Block): ts.Expression | undefined {
+  const stmt = block?.statements[0];
+  return stmt && block?.statements.length === 1 && ts.isReturnStatement(stmt)
+    ? stmt.expression
+    : undefined;
+}
+
+// Only exempt a serialization helper. Sending or saving a serialized payload
+// can fail independently of JSON.stringify and still needs error handling.
+function isStringifyFallback(tryStmt: ts.TryStatement): boolean {
+  const result = soleReturnValue(tryStmt.tryBlock);
+  const fallback = soleReturnValue(tryStmt.catchClause?.block);
+  if (!result || !fallback) return false;
+
+  let call = result;
+  if (ts.isBinaryExpression(result) &&
+      result.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+    if (result.right.getText() !== fallback.getText()) return false;
+    call = result.left;
+  }
+  return (
+    ts.isCallExpression(call) &&
+    call.expression.getText() === 'JSON.stringify' &&
+    call.arguments.length === 1 &&
+    ts.isIdentifier(call.arguments[0]!)
+  );
+}
+
 export function isBenignProbeTryCatch(
   sourceFile: ts.SourceFile,
   tryStmt: ts.TryStatement,
@@ -270,6 +298,9 @@ export function isBenignProbeTryCatch(
   const tryBlockStatements = tryStmt.tryBlock.statements;
   if (tryBlockStatements.length > 3) {
     return false;
+  }
+  if (isStringifyFallback(tryStmt)) {
+    return true;
   }
   const tryText = tryStmt.tryBlock.getText(sourceFile);
   return BENIGN_PROBE_PATTERNS.some((p) => tryText.includes(p));

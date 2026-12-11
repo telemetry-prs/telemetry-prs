@@ -57,6 +57,8 @@ telemetry:
     - "log.fatal"
     - "req.log."
     - "request.log."
+    - "diag.warn"
+    - "diag.error"
 
 rules:
   broken-telemetry-refs:

@@ -220510,6 +220510,21 @@ function blockRethrows(sourceFile, block, catchVarName) {
   import_typescript.default.forEachChild(block, visit);
   return handled;
 }
+function soleReturnValue(block) {
+  const stmt = block?.statements[0];
+  return stmt && block?.statements.length === 1 && import_typescript.default.isReturnStatement(stmt) ? stmt.expression : void 0;
+}
+function isStringifyFallback(tryStmt) {
+  const result = soleReturnValue(tryStmt.tryBlock);
+  const fallback = soleReturnValue(tryStmt.catchClause?.block);
+  if (!result || !fallback) return false;
+  let call = result;
+  if (import_typescript.default.isBinaryExpression(result) && result.operatorToken.kind === import_typescript.default.SyntaxKind.QuestionQuestionToken) {
+    if (result.right.getText() !== fallback.getText()) return false;
+    call = result.left;
+  }
+  return import_typescript.default.isCallExpression(call) && call.expression.getText() === "JSON.stringify" && call.arguments.length === 1 && import_typescript.default.isIdentifier(call.arguments[0]);
+}
 function isBenignProbeTryCatch(sourceFile, tryStmt, catchEffectiveLines) {
   if (catchEffectiveLines > 4) {
     return false;
@@ -220517,6 +220532,9 @@ function isBenignProbeTryCatch(sourceFile, tryStmt, catchEffectiveLines) {
   const tryBlockStatements = tryStmt.tryBlock.statements;
   if (tryBlockStatements.length > 3) {
     return false;
+  }
+  if (isStringifyFallback(tryStmt)) {
+    return true;
   }
   const tryText = tryStmt.tryBlock.getText(sourceFile);
   return BENIGN_PROBE_PATTERNS.some((p) => tryText.includes(p));
@@ -220635,6 +220653,7 @@ var HIGH_CARDINALITY_LABEL_KEY_RE = /^(?:id|uuid|guid|email|useremail|ip|clienti
 var HIGH_CARDINALITY_VALUE_RE = /\b(?:req|request)\.(?:url|originalUrl|path)\b|\b(?:err|error)\.(?:message|stack)\b|\bDate\.now\s*\(|\bnew\s+Date\s*\(|\b(?:crypto\.)?randomUUID\s*\(|\buuid(?:v[147])?\s*\(|\bMath\.random\s*\(/;
 var PII_KEY_RE = /^(?:password|passwd|pwd|secret|clientsecret|apikey|accesstoken|refreshtoken|authtoken|bearertoken|authorization|cookie|setcookie|ssn|socialsecurity|socialsecuritynumber|creditcard|cardnumber|cvv|cvc|pan|iban|email|useremail|customeremail|phone|phonenumber|mobilephone|dateofbirth|dob|privatekey|taxid)$/i;
 var PII_VALUE_RE = /\b(?:req|request)\.headers(?:\[['"`](?:authorization|cookie|x-api-key|cf-access-jwt-assertion)['"`]\]|\.(?:authorization|cookie)\b|\.get\s*\(\s*['"`](?:authorization|cookie|x-api-key|cf-access-jwt-assertion)['"`]\s*\))|\b(?:process\.)?env(?:\.[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS)\b|\.(?:PRIVATE_[A-Z0-9_]+|OWNER_EMAIL)\b|\[['"`][A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|PRIVATE_[A-Z0-9_]+|OWNER_EMAIL)['"`]\])/i;
+var RAW_PII_OBJECT_RE = /^(?:(?:req|request|ctx\.req|c\.req|event|incoming|httpReq)\.headers|process\.env|(?:req|request)\.cookies)$/i;
 var LOGGER_RECEIVER_RE = /(?:^|\.)(?:logger|log)$/i;
 var LOGGER_METHODS = /* @__PURE__ */ new Set(["trace", "debug", "info", "warn", "error", "fatal"]);
 var CONSOLE_LOG_METHODS = /* @__PURE__ */ new Set(["log", "info", "warn", "error", "debug"]);
@@ -220689,9 +220708,20 @@ function isPiiKey(raw) {
   return PII_KEY_RE.test(normalizeMetricLabelKey(raw));
 }
 function inspectPiiObject(sourceFile, obj) {
+  if (!import_typescript2.default.isObjectLiteralExpression(obj)) {
+    const text = obj.getText(sourceFile).trim();
+    return { keys: [], values: RAW_PII_OBJECT_RE.test(text) ? [text] : [] };
+  }
   const keys = /* @__PURE__ */ new Set();
   const values = /* @__PURE__ */ new Set();
   for (const prop of obj.properties) {
+    if (import_typescript2.default.isSpreadAssignment(prop)) {
+      const spreadText = unwrapExpression(prop.expression).getText(sourceFile).trim();
+      if (spreadText === "env" || RAW_PII_OBJECT_RE.test(spreadText)) {
+        values.add(`...${spreadText}`);
+      }
+      continue;
+    }
     if (import_typescript2.default.isShorthandPropertyAssignment(prop)) {
       const key2 = prop.name.text;
       if (isPiiKey(key2)) {
@@ -221900,50 +221930,10 @@ function extractCodeUnits(filePath, sourceText, patterns) {
         } else if (methodName === "setAttributes" && node.arguments.length >= 1 || methodName === "addEvent" && node.arguments.length >= 2) {
           const rawArg = methodName === "setAttributes" ? node.arguments[0] : node.arguments[1];
           const objArg = unwrapExpression(rawArg);
-          if (import_typescript2.default.isObjectLiteralExpression(objArg)) {
-            const pii = inspectPiiObject(sourceFile, objArg);
-            if (pii.keys.length > 0 || pii.values.length > 0) {
-              const { startLine, endLine } = getLineRange(sourceFile, node);
-              const anchorNodes = [node, objArg, findEnclosingStatement(node)];
-              const ignored = hasIgnoreDirective(
-                sourceFile,
-                anchorNodes,
-                "pii-in-telemetry"
-              );
-              units.push({
-                ruleId: "pii-in-telemetry",
-                kind: "pii-in-telemetry",
-                symbolName: `${receiverText}.${methodName}`,
-                framework: "opentelemetry",
-                startLine,
-                endLine,
-                lineCount: Math.max(1, endLine - startLine + 1),
-                ignored,
-                foundSignals: [],
-                piiKeys: pii.keys,
-                piiValues: pii.values
-              });
-            }
-          }
-        } else if (LOGGER_RECEIVER_RE.test(receiverText) && LOGGER_METHODS.has(methodName)) {
-          const allKeys = /* @__PURE__ */ new Set();
-          const allValues = /* @__PURE__ */ new Set();
-          for (const rawArg of node.arguments) {
-            const argExpr = unwrapExpression(rawArg);
-            if (import_typescript2.default.isObjectLiteralExpression(argExpr)) {
-              const pii = inspectPiiObject(sourceFile, argExpr);
-              for (const k of pii.keys) allKeys.add(k);
-              for (const v of pii.values) allValues.add(v);
-            } else {
-              const argText = rawArg.getText(sourceFile);
-              if (PII_VALUE_RE.test(argText)) {
-                allValues.add(argText);
-              }
-            }
-          }
-          if (allKeys.size > 0 || allValues.size > 0) {
+          const pii = inspectPiiObject(sourceFile, objArg);
+          if (pii.keys.length > 0 || pii.values.length > 0) {
             const { startLine, endLine } = getLineRange(sourceFile, node);
-            const anchorNodes = [node, findEnclosingStatement(node)];
+            const anchorNodes = [node, objArg, findEnclosingStatement(node)];
             const ignored = hasIgnoreDirective(
               sourceFile,
               anchorNodes,
@@ -221953,25 +221943,33 @@ function extractCodeUnits(filePath, sourceText, patterns) {
               ruleId: "pii-in-telemetry",
               kind: "pii-in-telemetry",
               symbolName: `${receiverText}.${methodName}`,
-              framework: "structured-log",
+              framework: "opentelemetry",
               startLine,
               endLine,
               lineCount: Math.max(1, endLine - startLine + 1),
               ignored,
               foundSignals: [],
-              piiKeys: Array.from(allKeys),
-              piiValues: Array.from(allValues)
+              piiKeys: pii.keys,
+              piiValues: pii.values
             });
           }
-        } else if (receiverText === "console" && CONSOLE_LOG_METHODS.has(methodName)) {
-          const leakedValues = /* @__PURE__ */ new Set();
+        } else if (LOGGER_RECEIVER_RE.test(receiverText) && LOGGER_METHODS.has(methodName) || receiverText === "console" && CONSOLE_LOG_METHODS.has(methodName)) {
+          const isConsole = receiverText === "console";
+          const allKeys = /* @__PURE__ */ new Set();
+          const allValues = /* @__PURE__ */ new Set();
           for (const rawArg of node.arguments) {
-            const argText = rawArg.getText(sourceFile);
-            if (PII_VALUE_RE.test(argText)) {
-              leakedValues.add(argText);
+            const argExpr = unwrapExpression(rawArg);
+            const pii = inspectPiiObject(sourceFile, argExpr);
+            if (!isConsole) {
+              for (const key of pii.keys) allKeys.add(key);
+            }
+            for (const value of pii.values) allValues.add(value);
+            if (!import_typescript2.default.isObjectLiteralExpression(argExpr) || isConsole && !pii.values.length) {
+              const argText = argExpr.getText(sourceFile);
+              if (PII_VALUE_RE.test(argText)) allValues.add(argText);
             }
           }
-          if (leakedValues.size > 0) {
+          if (allKeys.size > 0 || allValues.size > 0) {
             const { startLine, endLine } = getLineRange(sourceFile, node);
             const ignored = hasIgnoreDirective(
               sourceFile,
@@ -221981,15 +221979,15 @@ function extractCodeUnits(filePath, sourceText, patterns) {
             units.push({
               ruleId: "pii-in-telemetry",
               kind: "pii-in-telemetry",
-              symbolName: `console.${methodName}`,
-              framework: "console",
+              symbolName: `${receiverText}.${methodName}`,
+              framework: isConsole ? "console" : "structured-log",
               startLine,
               endLine,
               lineCount: Math.max(1, endLine - startLine + 1),
               ignored,
               foundSignals: [],
-              piiKeys: [],
-              piiValues: Array.from(leakedValues)
+              piiKeys: Array.from(allKeys),
+              piiValues: Array.from(allValues)
             });
           }
         } else if (methodName === "catch" && node.arguments.length === 1 && import_typescript2.default.isCallExpression(unwrapExpression(node.expression.expression)) && !BENIGN_PROMISE_CATCH_RE.test(receiverText)) {
@@ -222682,7 +222680,9 @@ var DEFAULT_CONFIG = {
       "log.error",
       "log.fatal",
       "req.log.",
-      "request.log."
+      "request.log.",
+      "diag.warn",
+      "diag.error"
     ]
   },
   rules: {
@@ -223219,7 +223219,7 @@ function buildSarifReport(report) {
         tool: {
           driver: {
             name: "Telemetry PRs",
-            version: "0.3.2",
+            version: "0.3.3",
             informationUri: "https://github.com/telemetry-prs/telemetry-prs",
             rules
           }

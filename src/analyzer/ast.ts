@@ -138,6 +138,9 @@ const PII_KEY_RE =
 const PII_VALUE_RE =
   /\b(?:req|request)\.headers(?:\[['"`](?:authorization|cookie|x-api-key|cf-access-jwt-assertion)['"`]\]|\.(?:authorization|cookie)\b|\.get\s*\(\s*['"`](?:authorization|cookie|x-api-key|cf-access-jwt-assertion)['"`]\s*\))|\b(?:process\.)?env(?:\.[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS)\b|\.(?:PRIVATE_[A-Z0-9_]+|OWNER_EMAIL)\b|\[['"`][A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|PRIVATE_[A-Z0-9_]+|OWNER_EMAIL)['"`]\])/i;
 
+const RAW_PII_OBJECT_RE =
+  /^(?:(?:req|request|ctx\.req|c\.req|event|incoming|httpReq)\.headers|process\.env|(?:req|request)\.cookies)$/i;
+
 const LOGGER_RECEIVER_RE = /(?:^|\.)(?:logger|log)$/i;
 const LOGGER_METHODS = new Set(['trace', 'debug', 'info', 'warn', 'error', 'fatal']);
 const CONSOLE_LOG_METHODS = new Set(['log', 'info', 'warn', 'error', 'debug']);
@@ -202,12 +205,24 @@ function isPiiKey(raw: string): boolean {
 
 function inspectPiiObject(
   sourceFile: ts.SourceFile,
-  obj: ts.ObjectLiteralExpression,
+  obj: ts.Expression,
 ): { keys: string[]; values: string[] } {
+  if (!ts.isObjectLiteralExpression(obj)) {
+    const text = obj.getText(sourceFile).trim();
+    return { keys: [], values: RAW_PII_OBJECT_RE.test(text) ? [text] : [] };
+  }
   const keys = new Set<string>();
   const values = new Set<string>();
 
   for (const prop of obj.properties) {
+    if (ts.isSpreadAssignment(prop)) {
+      const spreadText = unwrapExpression(prop.expression).getText(sourceFile).trim();
+      // A standalone "env" may just be a deployment name like "staging".
+      if (spreadText === 'env' || RAW_PII_OBJECT_RE.test(spreadText)) {
+        values.add(`...${spreadText}`);
+      }
+      continue;
+    }
     if (ts.isShorthandPropertyAssignment(prop)) {
       const key = prop.name.text;
       if (isPiiKey(key)) {
@@ -1660,53 +1675,10 @@ export function extractCodeUnits(
         ) {
           const rawArg = methodName === 'setAttributes' ? node.arguments[0]! : node.arguments[1]!;
           const objArg = unwrapExpression(rawArg);
-          if (ts.isObjectLiteralExpression(objArg)) {
-            const pii = inspectPiiObject(sourceFile, objArg);
-            if (pii.keys.length > 0 || pii.values.length > 0) {
-              const { startLine, endLine } = getLineRange(sourceFile, node);
-              const anchorNodes = [node, objArg, findEnclosingStatement(node)];
-              const ignored = hasIgnoreDirective(
-                sourceFile,
-                anchorNodes,
-                'pii-in-telemetry',
-              );
-              units.push({
-                ruleId: 'pii-in-telemetry',
-                kind: 'pii-in-telemetry',
-                symbolName: `${receiverText}.${methodName}`,
-                framework: 'opentelemetry',
-                startLine,
-                endLine,
-                lineCount: Math.max(1, endLine - startLine + 1),
-                ignored,
-                foundSignals: [],
-                piiKeys: pii.keys,
-                piiValues: pii.values,
-              });
-            }
-          }
-        } else if (
-          LOGGER_RECEIVER_RE.test(receiverText) &&
-          LOGGER_METHODS.has(methodName)
-        ) {
-          const allKeys = new Set<string>();
-          const allValues = new Set<string>();
-          for (const rawArg of node.arguments) {
-            const argExpr = unwrapExpression(rawArg);
-            if (ts.isObjectLiteralExpression(argExpr)) {
-              const pii = inspectPiiObject(sourceFile, argExpr);
-              for (const k of pii.keys) allKeys.add(k);
-              for (const v of pii.values) allValues.add(v);
-            } else {
-              const argText = rawArg.getText(sourceFile);
-              if (PII_VALUE_RE.test(argText)) {
-                allValues.add(argText);
-              }
-            }
-          }
-          if (allKeys.size > 0 || allValues.size > 0) {
+          const pii = inspectPiiObject(sourceFile, objArg);
+          if (pii.keys.length > 0 || pii.values.length > 0) {
             const { startLine, endLine } = getLineRange(sourceFile, node);
-            const anchorNodes = [node, findEnclosingStatement(node)];
+            const anchorNodes = [node, objArg, findEnclosingStatement(node)];
             const ignored = hasIgnoreDirective(
               sourceFile,
               anchorNodes,
@@ -1716,28 +1688,36 @@ export function extractCodeUnits(
               ruleId: 'pii-in-telemetry',
               kind: 'pii-in-telemetry',
               symbolName: `${receiverText}.${methodName}`,
-              framework: 'structured-log',
+              framework: 'opentelemetry',
               startLine,
               endLine,
               lineCount: Math.max(1, endLine - startLine + 1),
               ignored,
               foundSignals: [],
-              piiKeys: Array.from(allKeys),
-              piiValues: Array.from(allValues),
+              piiKeys: pii.keys,
+              piiValues: pii.values,
             });
           }
         } else if (
-          receiverText === 'console' &&
-          CONSOLE_LOG_METHODS.has(methodName)
+          (LOGGER_RECEIVER_RE.test(receiverText) && LOGGER_METHODS.has(methodName)) ||
+          (receiverText === 'console' && CONSOLE_LOG_METHODS.has(methodName))
         ) {
-          const leakedValues = new Set<string>();
+          const isConsole = receiverText === 'console';
+          const allKeys = new Set<string>();
+          const allValues = new Set<string>();
           for (const rawArg of node.arguments) {
-            const argText = rawArg.getText(sourceFile);
-            if (PII_VALUE_RE.test(argText)) {
-              leakedValues.add(argText);
+            const argExpr = unwrapExpression(rawArg);
+            const pii = inspectPiiObject(sourceFile, argExpr);
+            if (!isConsole) {
+              for (const key of pii.keys) allKeys.add(key);
+            }
+            for (const value of pii.values) allValues.add(value);
+            if (!ts.isObjectLiteralExpression(argExpr) || (isConsole && !pii.values.length)) {
+              const argText = argExpr.getText(sourceFile);
+              if (PII_VALUE_RE.test(argText)) allValues.add(argText);
             }
           }
-          if (leakedValues.size > 0) {
+          if (allKeys.size > 0 || allValues.size > 0) {
             const { startLine, endLine } = getLineRange(sourceFile, node);
             const ignored = hasIgnoreDirective(
               sourceFile,
@@ -1747,15 +1727,15 @@ export function extractCodeUnits(
             units.push({
               ruleId: 'pii-in-telemetry',
               kind: 'pii-in-telemetry',
-              symbolName: `console.${methodName}`,
-              framework: 'console',
+              symbolName: `${receiverText}.${methodName}`,
+              framework: isConsole ? 'console' : 'structured-log',
               startLine,
               endLine,
               lineCount: Math.max(1, endLine - startLine + 1),
               ignored,
               foundSignals: [],
-              piiKeys: [],
-              piiValues: Array.from(leakedValues),
+              piiKeys: Array.from(allKeys),
+              piiValues: Array.from(allValues),
             });
           }
         } else if (

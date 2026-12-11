@@ -77,6 +77,8 @@ export const DEFAULT_CONFIG: TelemetryConfig = {
       'log.fatal',
       'req.log.',
       'request.log.',
+      'diag.warn',
+      'diag.error',
     ],
   },
   rules: {

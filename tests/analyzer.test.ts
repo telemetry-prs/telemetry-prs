@@ -1312,3 +1312,99 @@ export async function hashFileWasm(file: File): Promise<string> {
     ],
   );
 });
+
+test('flags raw header and env spreads in pii-in-telemetry while skipping safe header wrappers, diag.error, and JSON.stringify catches', () => {
+  const code = `
+function traceHttp(span: any, req: any, diag: any, _diag: any, value: unknown) {
+  span.setAttributes({ 'http.route': '/orders', ...req.headers });
+  span.setAttributes({ 'http.route': '/orders', ...getSafeHeaders(req.headers) });
+  span.setAttributes(req.headers);
+  logger.info({ ...process.env }, 'boot');
+
+  try {
+    observeResponse(value);
+  } catch (err) {
+    diag.error('Unable to observe response', err);
+  }
+
+  try {
+    observeStream(value);
+  } catch (err) {
+    _diag.error('Unable to observe stream', err);
+  }
+
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+`;
+
+  const report = analyzeTargets(
+    [{ filePath: 'src/instrumentation.ts', content: code }],
+    DEFAULT_CONFIG,
+  );
+
+  assert.deepEqual(
+    report.findings.map((f) => ({
+      ruleId: f.ruleId,
+      impact: f.impact,
+      symbolName: f.symbolName,
+    })),
+    [
+      { ruleId: 'pii-in-telemetry', impact: 'high', symbolName: 'span.setAttributes' },
+      { ruleId: 'pii-in-telemetry', impact: 'high', symbolName: 'span.setAttributes' },
+      { ruleId: 'pii-in-telemetry', impact: 'high', symbolName: 'logger.info' },
+    ],
+  );
+  assert.ok(report.findings[0]?.message.includes('...req.headers'));
+  assert.ok(report.findings[1]?.message.includes('req.headers'));
+  assert.ok(report.findings[2]?.message.includes('...process.env'));
+});
+
+test('keeps operations that serialize payloads in error-swallowing checks', () => {
+  const content = `
+async function send(job: unknown) {
+  try { await queue.send(JSON.stringify(job)); } catch (sendError) {}
+  try { const body = JSON.stringify(job); await publish(body); } catch (publishError) {}
+  try { return JSON.stringify(await readJob()); } catch (readError) { return ''; }
+  try { return JSON.stringify(job) ?? await loadDefault(); } catch (loadError) { return ''; }
+}
+function stringify(job: unknown) {
+  try { return JSON.stringify(job); } catch { return '[unserializable]'; }
+}
+`;
+  const report = analyzeTargets([{ filePath: 'src/send.ts', content }], DEFAULT_CONFIG);
+  assert.deepEqual(report.findings.map((f) => [f.ruleId, f.symbolName]), [
+    ['error-swallowing', 'catch (sendError)'],
+    ['error-swallowing', 'catch (publishError)'],
+    ['error-swallowing', 'catch (readError)'],
+    ['error-swallowing', 'catch (loadError)'],
+  ]);
+});
+
+test('flags raw headers, cookies and environment spreads while allowing deployment names', () => {
+  const content = `
+function emit(req: any, env: any) {
+  console.log({ ...process.env });
+  console.warn(req.headers);
+  logger.info({ ...(req.cookies as object) });
+  logger.debug({ ...env });
+  logger.warn(process.env);
+  requests.add(1, { ...req.headers });
+  withSpan('auth', { ...req.headers }, work);
+  span.addEvent('done', req.cookies);
+  console.info({ ...getSafeHeaders(req.headers) });
+  logger.info(req.headers['content-type']);
+  // telemetry-prs-ignore: pii-in-telemetry
+  logger.info({ ...req.headers });
+}
+const env = 'staging';
+logger.info(env);
+console.log(env);
+`;
+  const report = analyzeTargets([{ filePath: 'src/events.ts', content }], DEFAULT_CONFIG);
+  assert.ok(report.findings.every((f) => f.ruleId === 'pii-in-telemetry' && f.impact === 'high'));
+  assert.deepEqual(report.findings.map((f) => f.line), [3, 4, 5, 6, 7, 8, 9, 10]);
+});
